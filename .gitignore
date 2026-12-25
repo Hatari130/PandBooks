@@ -1,0 +1,18 @@
+# Build outputs
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Portable runtime data & logs
+PandBooks-Data/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
