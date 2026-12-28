@@ -20,6 +20,15 @@
       "sha256": "73ad00ca53c0027fdc778a96a337199fe1764db10155641daa266c7b19981c49"
     },
     {
+      "id": "z-library",
+      "name": "Z-Library",
+      "description": "在书架搜索书目、查看详情，导入可用的 PDF 或 EPUB。卸载保留已导入的书和阅读进度。",
+      "version": "1.0.0",
+      "file": "z-library-1.0.0.mjs",
+      "bytes": 44334,
+      "sha256": "99c70c3f54e49f19183f9b18e8c1c1ad009bad9933f753faccd7c104321733f5"
+    },
+    {
       "id": "film-terms",
       "name": "电影术语",
       "description": "收录电影研究常用词时，优先在本机匹配中文释义，无需 AI。",
