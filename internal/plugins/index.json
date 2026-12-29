@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "plugins": [
+    {
+      "id": "ai-assistant",
+      "name": "AI 伴读",
+      "description": "选中原文直接提问，按书保存对话。支持通用模型 API 和本机 CLI。",
+      "version": "1.1.0",
+      "file": "ai-assistant-1.1.0.mjs",
+      "bytes": 16604,
+      "sha256": "e67232949f22eeb989179761c93df5198d2294bff23bfdd06e048abe06237a37"
+    },
+    {
+      "id": "vocab-notebook",
+      "name": "生词本",
+      "description": "划词收录、标记掌握，导出 Anki 或 Markdown。可搭配离线词库。",
+      "version": "1.0.0",
+      "file": "vocab-notebook-1.0.0.mjs",
+      "bytes": 9544,
+      "sha256": "73ad00ca53c0027fdc778a96a337199fe1764db10155641daa266c7b19981c49"
+    },
+    {
+      "id": "z-library",
+      "name": "Z-Library",
+      "description": "在书架搜索书目、查看详情，导入可用的 PDF 或 EPUB。卸载保留已导入的书和阅读进度。",
+      "version": "1.1.0",
+      "file": "z-library-1.1.0.mjs",
+      "bytes": 37772,
+      "sha256": "42a5ebf1706d927b861a10b628acb2a785ffc19845f7c15e4645163d809a7034"
+    },
+    {
+      "id": "film-terms",
+      "name": "电影术语",
+      "description": "收录电影研究常用词时，优先在本机匹配中文释义，无需 AI。",
+      "version": "1.0.0",
+      "file": "film-terms-1.0.0.json",
+      "requires": "vocab-notebook",
+      "bytes": 2501,
+      "sha256": "dc7a42376051a9c32416867f695639f6dee4e34c46acb27e255c81c77feea86a"
+    },
+    {
+      "id": "reading-prompts",
+      "name": "选段提问",
+      "description": "为伴读增加梳理论证、举例、换个观点和对照术语四种提问。",
+      "version": "1.0.0",
+      "file": "reading-prompts-1.0.0.json",
+      "requires": "ai-assistant",
+      "bytes": 639,
+      "sha256": "771ac4e9ed246966db4ede5d2adccbf15102321009c11d481a9c9af95ad34c5c"
+    }
+  ]
+}

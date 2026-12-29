@@ -11,17 +11,80 @@ import (
 )
 
 var (
-	reHTMLComment = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reMultiBlank  = regexp.MustCompile(`\n\s*\n+`)
-	reHeading     = regexp.MustCompile(`^(#{1,6})\s+(.+)$`)
-	reHR          = regexp.MustCompile(`^[-*_]{3,}$`)
-	reMDImg       = regexp.MustCompile(`^!\[([^\]]*)\]\(([^)]+)\)$`)
-	reHTMLImg     = regexp.MustCompile(`(?i)^(?:<div[^>]*>\s*)?<img\s+[^>]*src=["']([^"']+)["'][^>]*>(?:\s*</div>)?$`)
-	reLatexSup    = regexp.MustCompile(`\$\s*\^\{([^}]{1,30})\}\s*\$`)
-	reHeaderLeft  = regexp.MustCompile(`(?i)^(?:#{0,4}\s*)?(?:\d{1,4}|[ivxlcdm]{1,7})\s*[:·•.–\-|]\s*(.+)$`)
-	reHeaderRight = regexp.MustCompile(`(?i)^(?:#{0,4}\s*)?(.+?)\s*[:·•.–\-|]\s*(?:\d{1,4}|[ivxlcdm]{1,7})$`)
-	reBarePageNum = regexp.MustCompile(`(?i)^[-–—\s]*(?:\d{1,4}|[ivxlcdm]{1,7})[-–—\s]*$`)
+	reHTMLComment   = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reMultiBlank    = regexp.MustCompile(`\n\s*\n+`)
+	reHeading       = regexp.MustCompile(`^(#{1,6})\s+(.+)$`)
+	reHR            = regexp.MustCompile(`^[-*_]{3,}$`)
+	reMDImg         = regexp.MustCompile(`^!\[([^\]]*)\]\(([^)]+)\)$`)
+	reHTMLImg       = regexp.MustCompile(`(?i)^(?:<div[^>]*>\s*)?<img\s+[^>]*src=["']([^"']+)["'][^>]*>(?:\s*</div>)?$`)
+	reLatexSup      = regexp.MustCompile(`\$\s*\^\{([^}]{1,30})\}\s*\$`)
+	reHeaderLeft    = regexp.MustCompile(`(?i)^(?:#{0,4}\s*)?(?:\d{1,4}|[ivxlcdm]{1,7})\s*[:·•.–\-|]\s*(.+)$`)
+	reHeaderRight   = regexp.MustCompile(`(?i)^(?:#{0,4}\s*)?(.+?)\s*[:·•.–\-|]\s*(?:\d{1,4}|[ivxlcdm]{1,7})$`)
+	reSpaceHeaderL  = regexp.MustCompile(`(?i)^(?:#{0,4}\s*)?(?:\d{1,4}|[ivxlcdm]{1,6})\s+[A-Za-z\p{Han}\p{Hiragana}\p{Katakana}].*$`)
+	reSpaceHeaderR  = regexp.MustCompile(`(?i)^(?:#{0,4}\s*)?[A-Za-z\p{Han}\p{Hiragana}\p{Katakana}].*\s+(?:\d{1,4}|[ivxlcdm]{1,6})$`)
+	reBarePageNum   = regexp.MustCompile(`(?i)^[-–—\[\(\s]*(?:(?:p\.?|page)\s*)?(?:\d{1,4}|[ivxlcdm]{1,7})[-–—\]\)\s]*$`)
+	reNonAlnumLoose = regexp.MustCompile(`[^\p{L}\p{N}]+`)
+	reStripChapLead = regexp.MustCompile(`(?i)^(?:chapter\s+\w+|part\s+\w+|\d+[.)、:\s]+|第[一二三四五六七八九十百\d]+[章节讲篇部]\s*)`)
+	reBrokenFiRight = regexp.MustCompile(`¤([A-Za-z])`)
+	reBrokenFiLeft  = regexp.MustCompile(`([A-Za-z])¤`)
+	reBrokenFlRight = regexp.MustCompile(`®([A-Za-z])`)
+	reBrokenFlLeft  = regexp.MustCompile(`([A-Za-z])®`)
 )
+
+func FixBrokenLigatures(s string) string {
+	s = strings.NewReplacer(
+		"\uFB00", "ff",
+		"\uFB01", "fi",
+		"\uFB02", "fl",
+		"\uFB03", "ffi",
+		"\uFB04", "ffl",
+		"\uFB05", "st",
+		"\uFB06", "st",
+	).Replace(s)
+	if strings.Contains(s, "¤") {
+		s = reBrokenFiLeft.ReplaceAllString(s, "${1}fi")
+		s = reBrokenFiRight.ReplaceAllString(s, "fi${1}")
+	}
+	if strings.Contains(s, "®") {
+		s = reBrokenFlLeft.ReplaceAllString(s, "${1}fl")
+		s = reBrokenFlRight.ReplaceAllString(s, "fl${1}")
+	}
+	return s
+}
+
+func normLooseTitle(s string) string {
+	s = strings.ToLower(FixBrokenLigatures(s))
+	return reNonAlnumLoose.ReplaceAllString(s, "")
+}
+
+func looksLikeRunningEdge(line, bookTitle, chapTitle string) bool {
+	flat := strings.TrimSpace(strings.TrimLeft(line, "#"))
+	if flat == "" || len([]rune(flat)) > 110 {
+		return false
+	}
+	if reBarePageNum.MatchString(flat) {
+		return true
+	}
+	if strings.HasSuffix(flat, ".") || strings.HasSuffix(flat, "?") || strings.HasSuffix(flat, "!") ||
+		strings.HasSuffix(flat, "。") || strings.HasSuffix(flat, "？") || strings.HasSuffix(flat, "！") {
+		return false
+	}
+	if reHeaderLeft.MatchString(line) || reHeaderRight.MatchString(line) ||
+		reSpaceHeaderL.MatchString(line) || reSpaceHeaderR.MatchString(line) {
+		return true
+	}
+	flatNorm := normLooseTitle(flat)
+	if len(flatNorm) < 4 {
+		return false
+	}
+	for _, ref := range []string{bookTitle, chapTitle, reStripChapLead.ReplaceAllString(chapTitle, "")} {
+		rn := normLooseTitle(ref)
+		if len(rn) >= 4 && (flatNorm == rn || (len(flatNorm) >= 8 && (strings.Contains(rn, flatNorm) || strings.Contains(flatNorm, rn)))) {
+			return true
+		}
+	}
+	return false
+}
 
 func NormalizeLatexSup(s string) string {
 	return reLatexSup.ReplaceAllString(s, "<sup>$1</sup>")
@@ -39,16 +102,20 @@ func DetectLanguage(sample string) string {
 			latin++
 		}
 	}
-	if kana > 15 {
+	if kana > 15 || (kana >= 2 && kana*8 >= cjk && kana+cjk > latin) {
 		return "ja"
 	}
-	if latin >= cjk {
+	if cjk > latin {
+		return "zh"
+	}
+	if latin > 0 {
 		return "en"
 	}
 	return "auto"
 }
 
 func StripRunningHeaderFooter(pageText, bookTitle, chapTitle string, isFirstPage bool) string {
+	pageText = FixBrokenLigatures(pageText)
 	rawLines := strings.Split(strings.ReplaceAll(pageText, "\r\n", "\n"), "\n")
 	for len(rawLines) > 0 && strings.TrimSpace(rawLines[0]) == "" {
 		rawLines = rawLines[1:]
@@ -57,26 +124,36 @@ func StripRunningHeaderFooter(pageText, bookTitle, chapTitle string, isFirstPage
 		rawLines = rawLines[:len(rawLines)-1]
 	}
 
-	if len(rawLines) > 0 && !isFirstPage {
-		first := strings.TrimSpace(rawLines[0])
-		flat := strings.TrimSpace(strings.TrimLeft(first, "#"))
-		if len([]rune(flat)) < 75 {
-			isHead := reHeaderLeft.MatchString(first) || reHeaderRight.MatchString(first) || reBarePageNum.MatchString(flat)
-			if !isHead && bookTitle != "" && len(bookTitle) > 3 && strings.Contains(strings.ToLower(flat), strings.ToLower(bookTitle)) {
-				isHead = true
-			}
-			if !isHead && chapTitle != "" && len(chapTitle) > 3 && strings.Contains(strings.ToLower(flat), strings.ToLower(chapTitle)) {
-				isHead = true
-			}
-			if isHead && !strings.HasSuffix(flat, ".") && !strings.HasSuffix(flat, "?") && !strings.HasSuffix(flat, "!") {
-				rawLines = rawLines[1:]
-			}
+	// Top running header (1-line or 2-line wrapped)
+	if len(rawLines) > 1 && !isFirstPage {
+		if len(rawLines) >= 3 && looksLikeRunningEdge(strings.TrimSpace(rawLines[0])+" "+strings.TrimSpace(rawLines[1]), bookTitle, chapTitle) {
+			rawLines = rawLines[2:]
+		} else if looksLikeRunningEdge(strings.TrimSpace(rawLines[0]), bookTitle, chapTitle) {
+			rawLines = rawLines[1:]
 		}
 	}
 
-	for len(rawLines) > 0 && reBarePageNum.MatchString(strings.TrimSpace(rawLines[len(rawLines)-1])) {
-		rawLines = rawLines[:len(rawLines)-1]
+	// Bottom running footer (2-line wrapped or 1-line) & bare page numbers
+	for len(rawLines) > 1 {
+		last := strings.TrimSpace(rawLines[len(rawLines)-1])
+		if last == "" {
+			rawLines = rawLines[:len(rawLines)-1]
+			continue
+		}
+		if len(rawLines) >= 3 {
+			prev := strings.TrimSpace(rawLines[len(rawLines)-2])
+			if prev != "" && looksLikeRunningEdge(prev+" "+last, bookTitle, chapTitle) {
+				rawLines = rawLines[:len(rawLines)-2]
+				continue
+			}
+		}
+		if looksLikeRunningEdge(last, bookTitle, chapTitle) {
+			rawLines = rawLines[:len(rawLines)-1]
+			continue
+		}
+		break
 	}
+
 	for len(rawLines) > 0 && strings.TrimSpace(rawLines[0]) == "" {
 		rawLines = rawLines[1:]
 	}
@@ -86,6 +163,7 @@ func StripRunningHeaderFooter(pageText, bookTitle, chapTitle string, isFirstPage
 func MarkdownToBlocks(md string, chapNum int) []storage.Block {
 	cleaned := reHTMLComment.ReplaceAllString(md, "")
 	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
+	cleaned = FixBrokenLigatures(cleaned)
 	cleaned = NormalizeLatexSup(cleaned)
 
 	chunks := reMultiBlank.Split(strings.TrimSpace(cleaned), -1)
@@ -114,6 +192,17 @@ func MarkdownToBlocks(md string, chapNum int) []storage.Block {
 		}
 
 		if len(lines) == 1 {
+			// The local PDF parser places notes after the complete paragraph,
+			// even if the paragraph spans a page break.
+			if note, ok := strings.CutPrefix(chunk, "> [!NOTE] "); ok && strings.TrimSpace(note) != "" {
+				blocks = append(blocks, storage.Block{
+					ID:     nextID(),
+					Type:   "footnote",
+					Orig:   strings.TrimSpace(note),
+					Status: "pending",
+				})
+				continue
+			}
 			if hm := reHeading.FindStringSubmatch(lines[0]); hm != nil {
 				blocks = append(blocks, storage.Block{
 					ID:     nextID(),

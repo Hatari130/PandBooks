@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode"
 
+	"bookpress/internal/atomicfile"
 	"bookpress/internal/parser"
 	"bookpress/internal/storage"
 )
@@ -73,7 +74,7 @@ func RunPaddleOCRBook(
 	}
 
 	onProgress(fmt.Sprintf("云端任务已建立 (%s)，等待版面识别…", jobID))
-	jsonlURL, err := pollJob(ctx, client, jobID, token, onProgress)
+	jsonlURL, expectedPages, err := pollJob(ctx, client, jobID, token, onProgress)
 	if err != nil {
 		return nil, "", err
 	}
@@ -83,12 +84,18 @@ func RunPaddleOCRBook(
 	if err != nil {
 		return nil, "", err
 	}
+	if expectedPages > 0 && len(pages) != expectedPages {
+		return nil, "", fmt.Errorf("OCR 页数不完整，预计 %d 页，收到 %d 页", expectedPages, len(pages))
+	}
 	if len(pages) == 0 {
 		return nil, "", errors.New("OCR 返回空白结果")
 	}
 
 	onProgress("正在按版面坐标拼接跨页断句并组装章节…")
 	chapters, lang := assemblePagesToChapters(pages, bookTitle)
+	if len(chapters) == 0 {
+		return nil, "", errors.New("未从 OCR 结果提取到有效章节")
+	}
 	return chapters, lang, nil
 }
 
@@ -100,28 +107,29 @@ func submitPDFJob(ctx context.Context, client *http.Client, pdfPath, token, mode
 	defer f.Close()
 
 	pr, pw := io.Pipe()
+	defer pr.Close()
 	mw := multipart.NewWriter(pw)
-
-	go func() {
-		defer pw.Close()
-		defer mw.Close()
-		_ = mw.WriteField("model", model)
-		_ = mw.WriteField("optionalPayload", `{"useDocOrientationClassify":false,"useDocUnwarping":false,"useChartRecognition":false}`)
-		part, err := mw.CreateFormFile("file", filepath.Base(pdfPath))
-		if err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		if _, err := io.Copy(part, f); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-	}()
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, paddleJobURL, pr)
 	if err != nil {
 		return "", err
 	}
+	go func() {
+		err := mw.WriteField("model", model)
+		if err == nil {
+			err = mw.WriteField("optionalPayload", `{"useDocOrientationClassify":false,"useDocUnwarping":false,"useChartRecognition":false}`)
+		}
+		if err == nil {
+			var part io.Writer
+			part, err = mw.CreateFormFile("file", filepath.Base(pdfPath))
+			if err == nil {
+				_, err = io.Copy(part, f)
+			}
+		}
+		if err == nil {
+			err = mw.Close()
+		}
+		_ = pw.CloseWithError(err)
+	}()
 	req.Header.Set("Authorization", "bearer "+token)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 
@@ -130,7 +138,10 @@ func submitPDFJob(ctx context.Context, client *http.Client, pdfPath, token, mode
 		return "", fmt.Errorf("上传 OCR 任务失败: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return "", err
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("OCR 接口返回 %d: %s", resp.StatusCode, string(body))
 	}
@@ -146,54 +157,83 @@ func submitPDFJob(ctx context.Context, client *http.Client, pdfPath, token, mode
 	return parsed.Data.JobID, nil
 }
 
-func pollJob(ctx context.Context, client *http.Client, jobID, token string, onProgress ProgressFunc) (string, error) {
-	pollClient := &http.Client{Timeout: 60 * time.Second}
+// ErrJobGone identifies terminal jobs that cannot be resumed on the next retry.
+var ErrJobGone = errors.New("OCR 任务已失效")
+
+type jobResponse struct {
+	Data struct {
+		State           string
+		ErrorMsg        string
+		ExtractProgress struct{ TotalPages, ExtractedPages int }
+		ResultURL       struct{ JsonURL string }
+	}
+}
+
+func queryJob(ctx context.Context, client *http.Client, id, token string) (jobResponse, bool, error) {
+	var reply jobResponse
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, paddleJobURL+"/"+id, nil)
+	if err != nil {
+		return reply, false, err
+	}
+	req.Header.Set("Authorization", "bearer "+token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return reply, true, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 404 || resp.StatusCode == 410 {
+		return reply, false, ErrJobGone
+	}
+	if resp.StatusCode != http.StatusOK {
+		return reply, resp.StatusCode == 429 || resp.StatusCode >= 500, fmt.Errorf("查询 OCR 进度失败 (HTTP %d)", resp.StatusCode)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&reply); err != nil {
+		return reply, true, fmt.Errorf("解析 OCR 进度失败: %w", err)
+	}
+	if reply.Data.State == "" {
+		return reply, true, errors.New("OCR 进度缺少任务状态")
+	}
+	return reply, false, nil
+}
+
+func pollJob(ctx context.Context, client *http.Client, jobID, token string, onProgress ProgressFunc) (string, int, error) {
+	failures := 0
+	total := 0
 	for {
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		default:
+		st, retry, err := queryJob(ctx, client, jobID, token)
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err()
 		}
-
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, paddleJobURL+"/"+jobID, nil)
-		req.Header.Set("Authorization", "bearer "+token)
-
-		resp, err := pollClient.Do(req)
-		if err == nil {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				var st struct {
-					Data struct {
-						State           string `json:"state"`
-						ErrorMsg        string `json:"errorMsg"`
-						ExtractProgress struct {
-							TotalPages     int `json:"totalPages"`
-							ExtractedPages int `json:"extractedPages"`
-						} `json:"extractProgress"`
-						ResultURL struct {
-							JsonURL string `json:"jsonUrl"`
-						} `json:"resultUrl"`
-					} `json:"data"`
+		if err != nil {
+			failures++
+			if !retry || failures >= 3 {
+				return "", 0, err
+			}
+		} else {
+			failures = 0
+			pr := st.Data.ExtractProgress
+			if pr.TotalPages > 0 {
+				total = pr.TotalPages
+			}
+			switch st.Data.State {
+			case "done":
+				if st.Data.ResultURL.JsonURL == "" {
+					return "", 0, errors.New("OCR 未提供结果地址")
 				}
-				if json.Unmarshal(body, &st) == nil {
-					switch st.Data.State {
-					case "done":
-						return st.Data.ResultURL.JsonURL, nil
-					case "failed":
-						return "", fmt.Errorf("云端 OCR 任务失败: %s", st.Data.ErrorMsg)
-					case "running":
-						onProgress(fmt.Sprintf("PaddleOCR-VL 识别中：%d / %d 页", st.Data.ExtractProgress.ExtractedPages, st.Data.ExtractProgress.TotalPages))
-					default:
-						onProgress(fmt.Sprintf("PaddleOCR-VL 排队中 (%s)…", st.Data.State))
-					}
-				}
+				return st.Data.ResultURL.JsonURL, total, nil
+			case "failed", "canceled", "cancelled":
+				return "", 0, fmt.Errorf("%w: %s", ErrJobGone, st.Data.ErrorMsg)
+			case "running":
+				onProgress(fmt.Sprintf("PaddleOCR-VL 识别中 · %d / %d 页", pr.ExtractedPages, total))
+			default:
+				onProgress(fmt.Sprintf("PaddleOCR-VL 排队中 (%s)…", st.Data.State))
 			}
 		}
-
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", 0, ctx.Err()
 		case <-time.After(4 * time.Second):
 		}
 	}
@@ -205,7 +245,9 @@ type imgTask struct {
 }
 
 func downloadPagesAndImages(ctx context.Context, client *http.Client, jsonlURL, imgsDir string, onProgress ProgressFunc) ([]pageResult, error) {
-	_ = os.MkdirAll(imgsDir, 0o755)
+	if err := os.MkdirAll(imgsDir, 0o755); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jsonlURL, nil)
 	if err != nil {
 		return nil, err
@@ -215,6 +257,9 @@ func downloadPagesAndImages(ctx context.Context, client *http.Client, jsonlURL, 
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("下载 OCR 结果失败 (HTTP %d)", resp.StatusCode)
+	}
 
 	var pages []pageResult
 	var tasks []imgTask
@@ -242,12 +287,18 @@ func downloadPagesAndImages(ctx context.Context, client *http.Client, jsonlURL, 
 				} `json:"layoutParsingResults"`
 			} `json:"result"`
 		}
-		if json.Unmarshal([]byte(line), &obj) != nil {
-			continue
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			return nil, fmt.Errorf("OCR 在第 %d 页附近的数据不完整: %w", pageIdx+1, err)
+		}
+		if len(obj.Result.LayoutParsingResults) == 0 {
+			return nil, fmt.Errorf("OCR 第 %d 页缺少版面数据", pageIdx+1)
 		}
 		for _, res := range obj.Result.LayoutParsingResults {
 			md := res.Markdown.Text
 			for imgPath, imgURL := range res.Markdown.Images {
+				if imgPath == "" || !strings.Contains(md, imgPath) {
+					continue
+				}
 				base := path.Base(strings.ReplaceAll(imgPath, "\\", "/"))
 				newName := fmt.Sprintf("p%04d_%s", pageIdx, base)
 				md = strings.ReplaceAll(md, imgPath, "imgs/"+newName)
@@ -262,58 +313,90 @@ func downloadPagesAndImages(ctx context.Context, client *http.Client, jsonlURL, 
 		}
 	}
 
-	if len(tasks) > 0 {
-		onProgress(fmt.Sprintf("正在并发下载 %d 幅原书插图…", len(tasks)))
-		sem := make(chan struct{}, 6)
-		var wg sync.WaitGroup
-		imgClient := &http.Client{Timeout: 90 * time.Second}
-		for _, t := range tasks {
-			wg.Add(1)
-			go func(task imgTask) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					return
-				}
-				downloadFileAtomic(ctx, imgClient, task.URL, task.Dst)
-			}(t)
-		}
-		wg.Wait()
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("读取 OCR 页面失败: %w", err)
 	}
-
+	if len(tasks) > 0 {
+		onProgress(fmt.Sprintf("正在下载 %d 幅原书插图…", len(tasks)))
+		if err := downloadImages(ctx, client, tasks); err != nil {
+			return nil, err
+		}
+	}
 	return pages, nil
 }
 
-func downloadFileAtomic(ctx context.Context, client *http.Client, url, dst string) {
-	if fi, err := os.Stat(dst); err == nil && fi.Size() > 0 {
-		return
+func downloadImages(ctx context.Context, client *http.Client, tasks []imgTask) error {
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	work := make(chan imgTask)
+	var wg sync.WaitGroup
+	for range min(6, len(tasks)) {
+		wg.Go(func() {
+			for task := range work {
+				if err := downloadFileAtomic(ctx, client, task.URL, task.Dst); err != nil {
+					stop(fmt.Errorf("下载插图 %s 失败: %w", filepath.Base(task.Dst), err))
+					return
+				}
+			}
+		})
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+dispatch:
+	for _, task := range tasks {
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case work <- task:
+		}
+	}
+	close(work)
+	wg.Wait()
+	return context.Cause(ctx)
+}
+
+func downloadFileAtomic(ctx context.Context, client *http.Client, url, dst string) error {
+	var lastErr error
+	for attempt := range 3 {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * time.Second):
+			}
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return
+			return err
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			time.Sleep(time.Duration(attempt+1) * time.Second)
+			lastErr = err
 			continue
 		}
-		data, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err == nil && resp.StatusCode == http.StatusOK && len(data) > 0 {
-			tmp := dst + ".part"
-			if os.WriteFile(tmp, data, 0o644) == nil {
-				_ = os.Rename(tmp, dst)
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			if resp.StatusCode >= 500 || resp.StatusCode == 429 {
+				continue
 			}
-			return
+			return lastErr
 		}
-		time.Sleep(time.Duration(attempt+1) * time.Second)
+		err = atomicfile.Write(dst, func(w io.Writer) error {
+			n, err := io.Copy(w, resp.Body)
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return errors.New("插图内容为空")
+			}
+			return nil
+		})
+		resp.Body.Close()
+		return err
 	}
+	return lastErr
 }
 
-var reChapterHead = regexp.MustCompile(`(?i)^#{1,2}\s*(?:chapter\s+\w+|part\s+\w+|introduction|preface|prologue|epilogue|conclusion|notes|第[一二三四五六七八九十百0-9]+[章节讲篇部]|序[章言]?|导[论言]|终章|结语)\b`)
+var reChapterHead = regexp.MustCompile(`(?i)^#{1,2}\s*(?:(?:chapter\s+\w+|part\s+\w+|introduction|preface|prologue|epilogue|conclusion|notes)\b|第[一二三四五六七八九十百零〇两0-9]+[章节讲篇部]|序[章言]?|导[论言]|终章|结语)`)
 
 func shouldJoinBlocks(prev, next []layoutBlock) (mode string, tailAnchor string) {
 	textLabels := map[string]bool{"text": true, "abstract": true, "content": true}
@@ -363,6 +446,9 @@ func shouldJoinBlocks(prev, next []layoutBlock) (mode string, tailAnchor string)
 	if strings.HasSuffix(tail, "-") && unicode.IsLower(firstHeadRune) {
 		return "dehyphen", anchor
 	}
+	if unicode.In(lastRune, unicode.Han, unicode.Katakana, unicode.Hiragana) && unicode.In(firstHeadRune, unicode.Han, unicode.Katakana, unicode.Hiragana) {
+		return "compact", anchor
+	}
 	return "space", anchor
 }
 
@@ -372,6 +458,7 @@ func assemblePagesToChapters(pages []pageResult, bookTitle string) ([]storage.Ch
 		startPage int
 		endPage   int
 		parts     []string
+		partPages []int
 	}
 
 	var rawChaps []rawChap
@@ -402,17 +489,23 @@ func assemblePagesToChapters(pages []pageResult, bookTitle string) ([]storage.Ch
 			cur.endPage = pg.PageNum - 1
 			rawChaps = append(rawChaps, cur)
 			cur = rawChap{title: newTitle, startPage: pg.PageNum}
-		} else if len(cur.parts) == 0 && newTitle != "" {
-			cur.title = newTitle
+		} else if len(cur.parts) == 0 {
+			cur.startPage = pg.PageNum
+			if newTitle != "" {
+				cur.title = newTitle
+			}
 		}
 
 		// Cross-page paragraph splice using layout blocks
 		if len(cur.parts) > 0 && i > 0 {
 			mode, anchor := shouldJoinBlocks(pages[i-1].Blocks, pg.Blocks)
 			prevPart := strings.TrimRight(cur.parts[len(cur.parts)-1], " \t\r\n")
-			if mode != "" && anchor != "" && strings.HasSuffix(prevPart, anchor) {
+			if mode != "" && anchor != "" && strings.HasSuffix(prevPart, anchor) && !strings.HasPrefix(cleaned, "#") && !strings.HasPrefix(cleaned, "![") {
 				if mode == "dehyphen" && strings.HasSuffix(prevPart, "-") {
 					cur.parts[len(cur.parts)-1] = prevPart[:len(prevPart)-1] + strings.TrimLeft(cleaned, " \t\r\n")
+					continue
+				} else if mode == "compact" {
+					cur.parts[len(cur.parts)-1] = prevPart + strings.TrimLeft(cleaned, " \t\r\n")
 					continue
 				} else if mode == "space" {
 					cur.parts[len(cur.parts)-1] = prevPart + " " + strings.TrimLeft(cleaned, " \t\r\n")
@@ -421,32 +514,35 @@ func assemblePagesToChapters(pages []pageResult, bookTitle string) ([]storage.Ch
 			}
 		}
 		cur.parts = append(cur.parts, cleaned)
+		cur.partPages = append(cur.partPages, pg.PageNum)
 	}
 	if len(cur.parts) > 0 {
 		cur.endPage = pages[len(pages)-1].PageNum
 		rawChaps = append(rawChaps, cur)
 	}
 
-	// If book had zero detected chapter headers and > 35 pages, split into ~20-page reading sections
-	if len(rawChaps) == 1 && len(rawChaps[0].parts) > 35 {
-		allParts := rawChaps[0].parts
+	// Blank pages and cross-page joins mean part indexes are not page numbers.
+	// Split only at paragraph boundaries and retain the physical page range.
+	if len(rawChaps) == 1 && len(pages) > 35 {
+		all := rawChaps[0]
 		rawChaps = nil
-		const chunkSize = 20
-		for start := 0; start < len(allParts); start += chunkSize {
-			end := start + chunkSize
-			if end > len(allParts) {
-				end = len(allParts)
+		for start := 0; start < len(all.parts); {
+			first := all.partPages[start]
+			end := start + 1
+			for end < len(all.parts) && all.partPages[end] < first+20 {
+				end++
 			}
-			secNum := len(rawChaps) + 1
+			last := all.endPage
+			if end < len(all.parts) {
+				last = all.partPages[end] - 1
+			}
 			rawChaps = append(rawChaps, rawChap{
-				title:     fmt.Sprintf("第 %d 节 (P.%d–%d)", secNum, start+1, end),
-				startPage: start + 1,
-				endPage:   end,
-				parts:     allParts[start:end],
+				title:     fmt.Sprintf("第 %d 节 (P.%d–%d)", len(rawChaps)+1, first, last),
+				startPage: first, endPage: last, parts: all.parts[start:end],
 			})
+			start = end
 		}
 	}
-
 	chapters := make([]storage.Chapter, 0, len(rawChaps))
 	for idx, rc := range rawChaps {
 		md := strings.Join(rc.parts, "\n\n")

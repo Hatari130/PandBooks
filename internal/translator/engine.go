@@ -1,7 +1,6 @@
 package translator
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,16 +8,17 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"bookpress/internal/brand"
 	"bookpress/internal/storage"
 )
 
@@ -30,6 +30,8 @@ type JobStatus struct {
 	ChapterNum     int               `json:"chapterNum"`
 	TotalJobs      int               `json:"totalJobs"`
 	DoneJobs       int               `json:"doneJobs"`
+	SkippedJobs    int               `json:"skippedJobs"`
+	TitleErrors    int               `json:"titleErrors"`
 	ErrorJobs      int               `json:"errorJobs"`
 	TotalBatches   int               `json:"totalBatches"`
 	DoneBatches    int               `json:"doneBatches"`
@@ -47,7 +49,7 @@ type TrayNotifyFunc func(running bool, tooltip string)
 type Engine struct {
 	store        *storage.Store
 	mu           sync.Mutex
-	chapLocks    sync.Map // key: "bookID:chapNum" -> *sync.Mutex
+	jobDone      chan struct{}
 	cancelFunc   context.CancelFunc
 	status       JobStatus
 	activeBlocks map[string]int
@@ -143,7 +145,7 @@ func (e *Engine) Stop() {
 	e.mu.Lock()
 	cancel := e.cancelFunc
 	if e.status.Running {
-		e.status.Message = "正在暂停，已译段落均已保存…"
+		e.status.Message = "正在暂停，等待当前写入完成…"
 		e.status.UpdatedAt = time.Now()
 	}
 	e.mu.Unlock()
@@ -152,12 +154,24 @@ func (e *Engine) Stop() {
 	}
 }
 
-func (e *Engine) getChapMutex(bookID string, chapNum int) *sync.Mutex {
-	key := fmt.Sprintf("%s:%d", bookID, chapNum)
-	v, _ := e.chapLocks.LoadOrStore(key, &sync.Mutex{})
-	return v.(*sync.Mutex)
+// StopBook waits for writes already dispatched by this job before a reparse
+// or deletion. A different book's translation is left alone.
+func (e *Engine) StopBook(ctx context.Context, id string) error {
+	e.mu.Lock()
+	if !e.status.Running || (id != "" && e.status.BookID != id) {
+		e.mu.Unlock()
+		return nil
+	}
+	cancel, done := e.cancelFunc, e.jobDone
+	e.mu.Unlock()
+	cancel()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
-
 func (e *Engine) updateStatus(mut func(st *JobStatus)) {
 	e.mu.Lock()
 	mut(&e.status)
@@ -167,7 +181,7 @@ func (e *Engine) updateStatus(mut func(st *JobStatus)) {
 	e.mu.Unlock()
 
 	if cb != nil {
-		tip := "PandBooks - 空闲"
+		tip := brand.Name + " · 空闲"
 		if snap.Running {
 			pct := 0
 			if snap.TotalJobs > 0 {
@@ -179,33 +193,40 @@ func (e *Engine) updateStatus(mut func(st *JobStatus)) {
 	}
 }
 
-type batchTask struct {
-	chapNum      int
-	blockIndices []int
-	contextOrig  string
+func (e *Engine) StartTranslate(bookID string, chapterNum int, forceRetranslate bool) error {
+	return e.StartTranslateAtRevision(bookID, chapterNum, forceRetranslate, nil)
 }
 
-func (e *Engine) StartTranslate(bookID string, chapterNum int, forceRetranslate bool) error {
-	st := e.store.GetSettings()
-	if st.EngineMode == "cli" {
-		if err := ValidateCLISettings(st); err != nil {
-			return err
-		}
-	} else {
-		if strings.TrimSpace(st.BaseURL) == "" || strings.TrimSpace(st.Model) == "" {
-			return errors.New("请先在「设置」中配置大模型接口地址与模型名称")
-		}
-		if strings.TrimSpace(st.APIKey) == "" && !strings.Contains(st.BaseURL, "127.0.0.1") && !strings.Contains(st.BaseURL, "localhost") {
-			return errors.New("请先在「设置」中填入大模型 API Key，或切换为「本机 CLI 直连」免 Key 翻译")
-		}
-	}
+func (e *Engine) StartTranslateAtRevision(bookID string, chapterNum int, forceRetranslate bool, parseRevision *string) error {
+	return e.StartJob(bookID, chapterNum, JobOptions{Force: forceRetranslate}, parseRevision)
+}
 
+type JobOptions struct {
+	Force      bool
+	FailedOnly bool
+}
+
+func (e *Engine) StartJob(bookID string, chapterNum int, options JobOptions, parseRevision *string) error {
+	if options.Force && options.FailedOnly {
+		return errors.New("补译失败段和强制重译不能同时使用")
+	}
 	book, err := e.store.GetBook(bookID)
 	if err != nil {
 		return err
 	}
+	if parseRevision != nil && *parseRevision != book.ParseRevision {
+		return storage.ErrConflict
+	}
+	st := e.store.GetSettings()
+	if err := ValidateTranslation(st); err != nil {
+		return err
+	}
+
 	if book.ParseStatus != "ready" {
 		return errors.New("书籍尚未完成解析，请等待解析完成后再开始翻译")
+	}
+	if chapterNum < 0 || chapterNum > len(book.Chapters) {
+		return errors.New("章节不存在")
 	}
 
 	e.mu.Lock()
@@ -215,6 +236,8 @@ func (e *Engine) StartTranslate(bookID string, chapterNum int, forceRetranslate 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.cancelFunc = cancel
+	done := make(chan struct{})
+	e.jobDone = done
 	scope := "book"
 	if chapterNum > 0 {
 		scope = "chapter"
@@ -237,382 +260,77 @@ func (e *Engine) StartTranslate(bookID string, chapterNum int, forceRetranslate 
 	}
 	e.mu.Unlock()
 
-	go e.runJob(ctx, bookID, chapterNum, forceRetranslate)
+	go func() {
+		defer close(done)
+		defer cancel()
+		e.runJob(ctx, book, chapterNum, options, st)
+	}()
 	return nil
 }
 
-func (e *Engine) runJob(ctx context.Context, bookID string, onlyChap int, force bool) {
-	defer func() {
-		e.mu.Lock()
-		e.activeBlocks = make(map[string]int)
-		e.liveDrafts = make(map[string]string)
-		e.mu.Unlock()
-		e.updateStatus(func(st *JobStatus) {
-			st.Running = false
-			st.ActiveBatches = 0
-			if errors.Is(ctx.Err(), context.Canceled) {
-				st.Message = fmt.Sprintf("已暂停（已完成 %d / %d 段，下次点击自动续译）", st.DoneJobs, st.TotalJobs)
-			} else if st.ErrorJobs > 0 {
-				st.Message = fmt.Sprintf("本轮结束：成功 %d 段，失败 %d 段（可点击继续重试失败段）", st.DoneJobs, st.ErrorJobs)
-			} else {
-				st.Message = fmt.Sprintf("翻译完成（共译完 %d 段）", st.DoneJobs)
-			}
-		})
-	}()
-
-	book, err := e.store.GetBook(bookID)
-	if err != nil {
-		e.updateStatus(func(st *JobStatus) { st.LastError = err.Error() })
-		return
-	}
-	settings := e.store.GetSettings()
-
-	var tasks []batchTask
-	var titleChaps []int
-	totalBlocksToDo := 0
-
-	for _, csum := range book.Chapters {
-		if onlyChap > 0 && csum.Number != onlyChap {
-			continue
-		}
-		ch, err := e.store.GetChapter(bookID, csum.Number)
-		if err != nil {
-			continue
-		}
-
-		if (strings.TrimSpace(ch.TitleZh) == "" || force) && strings.TrimSpace(ch.TitleOrig) != "" {
-			titleChaps = append(titleChaps, ch.Number)
-		}
-
-		var curIndices []int
-		curChars := 0
-		maxChars := settings.BatchMaxChars
-		if maxChars < 500 {
-			maxChars = 1800
-		}
-
-		flush := func() {
-			if len(curIndices) == 0 {
-				return
-			}
-			firstIdx := curIndices[0]
-			var ctxParts []string
-			for k := max(0, firstIdx-2); k < firstIdx; k++ {
-				if storage.IsTranslatableBlock(ch.Blocks[k]) {
-					ctxParts = append(ctxParts, ch.Blocks[k].Orig)
-				}
-			}
-			cp := make([]int, len(curIndices))
-			copy(cp, curIndices)
-			tasks = append(tasks, batchTask{
-				chapNum:      ch.Number,
-				blockIndices: cp,
-				contextOrig:  strings.Join(ctxParts, "\n"),
-			})
-			totalBlocksToDo += len(cp)
-			curIndices = nil
-			curChars = 0
-		}
-
-		for idx, blk := range ch.Blocks {
-			if !storage.IsTranslatableBlock(blk) {
-				flush()
-				continue
-			}
-			alreadyDone := !force && strings.TrimSpace(blk.Zh) != "" && (blk.Status == "done" || blk.Status == "edited")
-			if alreadyDone || (!force && blk.Status == "edited") {
-				flush()
-				continue
-			}
-			bLen := utf8.RuneCountInString(blk.Orig)
-			if len(curIndices) > 0 && (curChars+bLen > maxChars || len(curIndices) >= 8) {
-				flush()
-			}
-			curIndices = append(curIndices, idx)
-			curChars += bLen
-		}
-		flush()
-	}
-
-	if len(tasks) == 0 {
-		e.updateStatus(func(st *JobStatus) {
-			st.TotalJobs = 0
-			st.DoneJobs = 0
-			st.Message = "全部段落均已译完，无需重复翻译"
-		})
-		return
-	}
-
-	e.updateStatus(func(st *JobStatus) {
-		st.TotalJobs = totalBlocksToDo
-		st.DoneJobs = 0
-		st.TotalBatches = len(tasks)
-		st.DoneBatches = 0
-		st.ChapterNum = tasks[0].chapNum
-		st.Message = fmt.Sprintf("正在启动第 %d 章 · 共 %d 段（%d 批，并发 %d）", tasks[0].chapNum, totalBlocksToDo, len(tasks), settings.Concurrency)
-	})
-
-	workers := settings.Concurrency
-	if workers < 1 {
-		workers = 2
-	}
-	if workers > len(tasks) {
-		workers = len(tasks)
-	}
-
-	taskCh := make(chan batchTask, len(tasks))
-	for _, t := range tasks {
-		taskCh <- t
-	}
-	close(taskCh)
-
-	var doneCount int64
-	var errCount int64
-	var doneBatches int64
-	var wg sync.WaitGroup
-
-	// Translate book title & chapter titles asynchronously so Chapter 1 paragraphs start streaming immediately!
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if strings.TrimSpace(book.TitleZh) == "" && strings.TrimSpace(book.TitleOrig) != "" && ctx.Err() == nil {
-			if bzh, err := e.translateSingleText(ctx, settings, book, book.TitleOrig, true, nil); err == nil && strings.TrimSpace(bzh) != "" {
-				if freshBook, err2 := e.store.GetBook(bookID); err2 == nil {
-					freshBook.TitleZh = strings.TrimSpace(bzh)
-					_ = e.store.SaveBook(freshBook)
-				}
-			}
-		}
-		for _, cnum := range titleChaps {
-			if ctx.Err() != nil {
-				return
-			}
-			ch, err := e.store.GetChapter(bookID, cnum)
-			if err != nil || strings.TrimSpace(ch.TitleOrig) == "" {
-				continue
-			}
-			if tzh, err := e.translateSingleText(ctx, settings, book, ch.TitleOrig, true, nil); err == nil && strings.TrimSpace(tzh) != "" {
-				mu := e.getChapMutex(bookID, cnum)
-				mu.Lock()
-				if fresh, err2 := e.store.GetChapter(bookID, cnum); err2 == nil {
-					fresh.TitleZh = strings.TrimSpace(tzh)
-					_, _ = e.store.SaveChapterAndRefreshStats(bookID, fresh)
-				}
-				mu.Unlock()
-			}
-		}
-	}()
-
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for task := range taskCh {
-				if ctx.Err() != nil {
-					return
-				}
-				latestBook, err := e.store.GetBook(bookID)
-				if err != nil {
-					continue
-				}
-				latestSettings := e.store.GetSettings()
-				okBlocks, failBlocks, lastErr := e.executeBatch(ctx, latestSettings, latestBook, task)
-				if ctx.Err() != nil {
-					return
-				}
-				d := atomic.AddInt64(&doneCount, int64(okBlocks))
-				f := atomic.AddInt64(&errCount, int64(failBlocks))
-				db := atomic.AddInt64(&doneBatches, 1)
-				e.updateStatus(func(st *JobStatus) {
-					st.DoneJobs = int(d)
-					st.ErrorJobs = int(f)
-					st.DoneBatches = int(db)
-					st.ChapterNum = task.chapNum
-					st.Message = fmt.Sprintf("正在译制第 %d 章 · 已完 %d / %d 段（%d/%d 批）", task.chapNum, d, st.TotalJobs, db, st.TotalBatches)
-					if lastErr != nil {
-						st.LastError = lastErr.Error()
-					}
-				})
-			}
-		}()
-	}
-
-	wg.Wait()
-}
-
-func (e *Engine) executeBatch(ctx context.Context, settings storage.AppSettings, book *storage.BookProject, task batchTask) (int, int, error) {
-	mu := e.getChapMutex(book.ID, task.chapNum)
-	mu.Lock()
-	ch, err := e.store.GetChapter(book.ID, task.chapNum)
-	mu.Unlock()
-	if err != nil {
-		return 0, len(task.blockIndices), err
-	}
-
-	origTexts := make([]string, len(task.blockIndices))
-	blockIDs := make([]string, len(task.blockIndices))
-	for i, bIdx := range task.blockIndices {
-		origTexts[i] = ch.Blocks[bIdx].Orig
-		blockIDs[i] = ch.Blocks[bIdx].ID
-	}
-
-	e.markBatchStart(blockIDs, task.chapNum)
-	defer e.markBatchEnd(blockIDs)
-
-	onStreamSegs := func(partials []string) {
-		for i, txt := range partials {
-			if i < len(blockIDs) && strings.TrimSpace(txt) != "" {
-				e.updateLiveDraft(blockIDs[i], txt)
-			}
-		}
-	}
-
-	results, newTerms, batchErr := e.translateSegments(ctx, settings, book, origTexts, task.contextOrig, onStreamSegs)
-	if ctx.Err() != nil {
-		return 0, 0, ctx.Err()
-	}
-
-	// Any segment missing from batch response is retried individually for 100% alignment guarantee
-	for i := range origTexts {
-		if strings.TrimSpace(results[i]) == "" {
-			idx := i
-			if single, err2 := e.translateSingleText(ctx, settings, book, origTexts[idx], false, func(s string) {
-				if idx < len(blockIDs) {
-					e.updateLiveDraft(blockIDs[idx], s)
-				}
-			}); err2 == nil && strings.TrimSpace(single) != "" {
-				results[idx] = single
-				batchErr = nil
-			} else if err2 != nil {
-				batchErr = err2
-			}
-		}
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	fresh, err := e.store.GetChapter(book.ID, task.chapNum)
-	if err != nil {
-		return 0, len(task.blockIndices), err
-	}
-
-	okCnt, failCnt := 0, 0
-	for i, bIdx := range task.blockIndices {
-		if bIdx >= len(fresh.Blocks) {
-			continue
-		}
-		// Never overwrite manual edits made while batch was in-flight
-		if fresh.Blocks[bIdx].Status == "edited" {
-			okCnt++
-			continue
-		}
-		tr := strings.TrimSpace(results[i])
-		if tr != "" {
-			fresh.Blocks[bIdx].Zh = tr
-			fresh.Blocks[bIdx].Status = "done"
-			fresh.Blocks[bIdx].Error = ""
-			okCnt++
-		} else {
-			fresh.Blocks[bIdx].Status = "error"
-			if batchErr != nil {
-				fresh.Blocks[bIdx].Error = batchErr.Error()
-			} else {
-				fresh.Blocks[bIdx].Error = "模型返回为空"
-			}
-			failCnt++
-		}
-	}
-
-	_, _ = e.store.SaveChapterAndRefreshStats(book.ID, fresh)
-	if len(newTerms) > 0 {
-		_, _, _ = e.store.MergeGlossary(book.ID, newTerms)
-	}
-	return okCnt, failCnt, batchErr
-}
-
-func (e *Engine) TranslateSingleBlock(ctx context.Context, bookID string, chapNum int, blockID string) (*storage.Block, *storage.BookProject, error) {
-	settings := e.store.GetSettings()
-	book, err := e.store.GetBook(bookID)
-	if err != nil {
-		return nil, nil, err
-	}
-	ch, err := e.store.GetChapter(bookID, chapNum)
-	if err != nil {
-		return nil, nil, err
-	}
-	targetIdx := -1
-	for i := range ch.Blocks {
-		if ch.Blocks[i].ID == blockID {
-			targetIdx = i
-			break
-		}
-	}
-	if targetIdx < 0 {
-		return nil, nil, errors.New("未找到对应段落")
-	}
-
-	tr, err := e.translateSingleText(ctx, settings, book, ch.Blocks[targetIdx].Orig, ch.Blocks[targetIdx].Type == "heading", nil)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	mu := e.getChapMutex(bookID, chapNum)
-	mu.Lock()
-	defer mu.Unlock()
-	fresh, err := e.store.GetChapter(bookID, chapNum)
-	if err != nil {
-		return nil, nil, err
-	}
-	fresh.Blocks[targetIdx].Zh = strings.TrimSpace(tr)
-	fresh.Blocks[targetIdx].Status = "done"
-	fresh.Blocks[targetIdx].Error = ""
-	updatedBook, err := e.store.SaveChapterAndRefreshStats(bookID, fresh)
-	if err != nil {
-		return nil, nil, err
-	}
-	blk := fresh.Blocks[targetIdx]
-	return &blk, updatedBook, nil
-}
-
 func buildStyleInstruction(st storage.AppSettings) string {
+	if st.TargetLang != "" && !strings.HasPrefix(canonicalLang(st.TargetLang), "zh-") && !(st.StylePreset == "custom" && strings.TrimSpace(st.CustomPrompt) != "") {
+		style := "学术严谨，保留概念间的逻辑关系"
+		switch st.StylePreset {
+		case "literary":
+			style = "流畅自然，保留文学修辞、意象与节奏"
+		case "concise":
+			style = "简洁清晰，必要时拆分长句"
+		}
+		return "全文译成" + st.TargetLang + "，符合目标语言表达习惯，" + style + "。忠实原文，不漏译、不增补，保留 Markdown 格式和 <sup>N</sup> 脚注编号。按术语表统一译名。"
+	}
 	switch st.StylePreset {
 	case "literary":
-		return "翻译准则：1. 忠实原文全部细节与修辞意象，绝不漏译、缩写或自行发挥；2. 注重中文叙事呼吸感与节奏，脱去外文从句与连体修饰外壳，避免生硬翻译腔；3. 保留原有 Markdown 斜体、加粗与 <sup>/[^n] 脚注编号；4. 人名、作品名严格遵守术语表。"
+		return "翻译准则：1. 忠实原文全部细节与修辞意象，绝不漏译、缩写或自行发挥；2. 注重中文叙事呼吸感与节奏，脱去外文从句与连体修饰外壳，避免生硬翻译腔；3. 严格保留原有 Markdown 斜体、加粗，以及原文中的 <sup>N</sup> 上标脚注标签（必须继续以 <sup>N</sup> 紧贴对应词语或标点后，不可改写成普通数字）；4. 人名、作品名严格遵守术语表。"
 	case "concise":
-		return "翻译准则：1. 准确、清晰、简练，长句合理拆分为流畅短句；2. 被动语态自然转换为中文主动句；3. 专业术语前后统一，严格遵守术语表；4. 保留原有 Markdown 标记与脚注编号。"
+		return "翻译准则：1. 准确、清晰、简练，长句合理拆分为流畅短句；2. 被动语态自然转换为中文主动句；3. 专业术语前后统一，严格遵守术语表；4. 严格保留原有 Markdown 标记与 <sup>N</sup> 上标脚注标签（不可改写成普通数字）。"
 	case "custom":
 		if strings.TrimSpace(st.CustomPrompt) != "" {
 			return strings.TrimSpace(st.CustomPrompt)
 		}
 	}
 	// Default: "academic" (film theory / humanities publishing standard)
-	return "翻译准则：1. 忠实原意，不漏译、不缩写、不擅自增删；2. 只在不拆不足以成句时克制拆解外文多层从句，保留原有逻辑连接；3. 把生硬被动语态转为中文主动句或无主句，避免连续堆砌“的/地/得”与欧化长定语；4. 第一人称复数 we 统一译作“我们”；5. 人名、片名、核心概念严格按术语表，片名/书名首次出现可作“中文名（原名）”；6. 严格保留原有 Markdown 斜体 (*...*)、加粗与 <sup>/[^n] 脚注编号；7. 学术概念保持术语性，不口语化，不添加原文没有的解释。"
+	return "翻译准则：1. 忠实原意，不漏译、不缩写、不擅自增删；2. 只在不拆不足以成句时克制拆解外文多层从句，保留原有逻辑连接；3. 把生硬被动语态转为中文主动句或无主句，避免连续堆砌“的/地/得”与欧化长定语；4. 第一人称复数 we 统一译作“我们”；5. 人名、片名、核心概念严格按术语表，片名/书名首次出现可作“中文名（原名）”；6. 严格保留原有 Markdown 斜体 (*...*)、加粗与 <sup>N</sup> 上标脚注编号（原文中的 <sup>N</sup> 必须在译文中原样保留为 <sup>N</sup> 紧贴对应词语或标点后，不可改成普通数字）；7. 学术概念保持术语性，不口语化，不添加原文没有的解释。"
 }
 
-func matchGlossary(entries []storage.GlossaryEntry, text string) []storage.GlossaryEntry {
-	if len(entries) == 0 {
+type indexedTerm struct {
+	key   string
+	entry *storage.GlossaryEntry
+}
+
+type glossaryIndex []indexedTerm
+
+func indexGlossary(entries []storage.GlossaryEntry) glossaryIndex {
+	index := make(glossaryIndex, 0, len(entries))
+	for i := range entries {
+		key := strings.ToLower(strings.TrimSpace(entries[i].Source))
+		if key != "" && strings.TrimSpace(entries[i].Target) != "" {
+			index = append(index, indexedTerm{key, &entries[i]})
+		}
+	}
+	sort.SliceStable(index, func(i, j int) bool { return len(index[i].key) > len(index[j].key) })
+	return index
+}
+
+func (idx glossaryIndex) match(text string) []storage.GlossaryEntry {
+	if len(idx) == 0 {
 		return nil
 	}
-	sorted := make([]storage.GlossaryEntry, len(entries))
-	copy(sorted, entries)
-	sort.Slice(sorted, func(i, j int) bool {
-		return len(sorted[i].Source) > len(sorted[j].Source)
-	})
 	lower := strings.ToLower(text)
 	var hits []storage.GlossaryEntry
-	for _, g := range sorted {
-		src := strings.TrimSpace(g.Source)
-		if src == "" || strings.TrimSpace(g.Target) == "" {
-			continue
-		}
-		if strings.Contains(lower, strings.ToLower(src)) {
-			hits = append(hits, g)
+	for _, term := range idx {
+		if strings.Contains(lower, term.key) {
+			hits = append(hits, *term.entry)
 			if len(hits) >= 60 {
 				break
 			}
 		}
 	}
 	return hits
+}
+
+func matchGlossary(entries []storage.GlossaryEntry, text string) []storage.GlossaryEntry {
+	return indexGlossary(entries).match(text)
 }
 
 var (
@@ -668,6 +386,16 @@ func extractPartialSegments(raw string, count int) []string {
 
 func (e *Engine) translateSegments(ctx context.Context, st storage.AppSettings, book *storage.BookProject, segs []string, prevContext string, onPartial func([]string)) ([]string, []storage.GlossaryEntry, error) {
 	out := make([]string, len(segs))
+	if TranslationOnly(st) {
+		translated, err := translateTextList(ctx, st, book.Glossary, segs)
+		if err != nil {
+			return out, nil, err
+		}
+		if onPartial != nil {
+			onPartial(translated)
+		}
+		return translated, nil, nil
+	}
 	if len(segs) == 1 {
 		var singleDelta func(string)
 		if onPartial != nil {
@@ -742,14 +470,8 @@ func (e *Engine) translateSegments(ctx context.Context, st storage.AppSettings, 
 // merging them into the book's glossary without overwriting existing terms.
 func (e *Engine) ExtractGlossaryFromBook(ctx context.Context, bookID string) ([]storage.GlossaryEntry, int, error) {
 	st := e.store.GetSettings()
-	if st.EngineMode == "cli" {
-		if err := ValidateCLISettings(st); err != nil {
-			return nil, 0, err
-		}
-	} else {
-		if strings.TrimSpace(st.BaseURL) == "" || strings.TrimSpace(st.Model) == "" {
-			return nil, 0, errors.New("请先在「设置」中配置大模型或切换本机 CLI")
-		}
+	if err := ValidateAutomatic(st); err != nil {
+		return nil, 0, err
 	}
 
 	book, err := e.store.GetBook(bookID)
@@ -790,7 +512,7 @@ func (e *Engine) ExtractGlossaryFromBook(ctx context.Context, bookID string) ([]
 	for _, cs := range book.Chapters {
 		ch, err := e.store.GetChapter(bookID, cs.Number)
 		if err != nil {
-			continue
+			return nil, 0, fmt.Errorf("读取第 %d 章失败: %w", cs.Number, err)
 		}
 		if !appendLine(fmt.Sprintf("\n## 第%d章 %s / %s", ch.Number, ch.TitleOrig, ch.TitleZh)) {
 			break
@@ -886,6 +608,16 @@ func (e *Engine) ExtractGlossaryFromBook(ctx context.Context, bookID string) ([]
 }
 
 func (e *Engine) translateSingleText(ctx context.Context, st storage.AppSettings, book *storage.BookProject, orig string, isTitle bool, onDelta func(string)) (string, error) {
+	if TranslationOnly(st) {
+		parts, err := translateTextList(ctx, st, book.Glossary, []string{orig})
+		if err != nil {
+			return "", err
+		}
+		if onDelta != nil {
+			onDelta(parts[0])
+		}
+		return parts[0], nil
+	}
 	hits := matchGlossary(book.Glossary, orig)
 	var sys strings.Builder
 	sys.WriteString(fmt.Sprintf("你是一位资深%s图书译者与出版社责编。\n", st.TargetLang))
@@ -908,38 +640,124 @@ func (e *Engine) translateSingleText(ctx context.Context, st storage.AppSettings
 	}
 	res = strings.TrimSpace(res)
 	res = reSegExtract.ReplaceAllString(res, "$2")
+	if strings.TrimSpace(res) == "" {
+		return "", errors.New("模型返回为空")
+	}
 	return strings.TrimSpace(res), nil
 }
 
-func normalizeChatEndpoint(baseURL string) string {
-	u := strings.TrimSpace(strings.TrimRight(baseURL, "/"))
-	if strings.HasSuffix(u, "/chat/completions") {
-		return u
+func apiPath(raw, suffix string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
 	}
-	return u + "/chat/completions"
+	root := strings.TrimRight(u.Path, "/")
+	root = strings.TrimSuffix(root, "/chat/completions")
+	if !strings.HasSuffix(root, suffix) {
+		root += suffix
+	}
+	u.Path = root
+	return u.String()
+}
+
+// TranslateSelection intentionally receives no manuscript or stored glossary.
+func (e *Engine) TranslateSelection(ctx context.Context, text string) (string, error) {
+	st := e.store.GetSettings()
+	if err := ValidateTranslation(st); err != nil {
+		return "", err
+	}
+	return e.translateSingleText(ctx, st, &storage.BookProject{}, text, false, nil)
+}
+
+func normalizeChatEndpoint(baseURL string) string   { return apiPath(baseURL, "/chat/completions") }
+func normalizeModelsEndpoint(baseURL string) string { return apiPath(baseURL, "/models") }
+
+// FetchAPIModels queries an OpenAI-compatible GET /models endpoint to let users
+// pick from live available models in API mode.
+func FetchAPIModels(ctx context.Context, baseURL, apiKey string) ([]storage.CLIModelOption, error) {
+	if _, _, err := apiEndpoint(baseURL); err != nil {
+		return nil, err
+	}
+	endpoint := normalizeModelsEndpoint(baseURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(apiKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
+	}
+	client := apiClient(12 * time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, transportProblem(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if resp.StatusCode != http.StatusOK {
+		return nil, responseError(resp.StatusCode, raw)
+	}
+
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+		Models []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("解析模型列表失败: %w", err)
+	}
+	seen := map[string]int{}
+	var out []storage.CLIModelOption
+	for _, m := range parsed.Data {
+		appendUniqueModel(&out, seen, storage.CLIModelOption{ID: m.ID})
+	}
+	for _, m := range parsed.Models {
+		id := firstNonEmpty(m.ID, m.Name)
+		appendUniqueModel(&out, seen, storage.CLIModelOption{ID: id, Label: m.Name})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if len(out) == 0 {
+		return nil, errors.New("接口未返回可用模型列表")
+	}
+	return out, nil
 }
 
 func callChatCompletion(ctx context.Context, st storage.AppSettings, systemPrompt, userPrompt string, onDelta func(string)) (string, error) {
+	msgs := []map[string]string{
+		{"role": "system", "content": systemPrompt},
+		{"role": "user", "content": userPrompt},
+	}
+	return callChatMessages(ctx, st, msgs, onDelta, 3)
+}
+
+func callChatMessages(ctx context.Context, st storage.AppSettings, messages []map[string]string, onDelta func(string), attempts int) (string, error) {
+	if st.Provider == "claude" {
+		return claudeMessages(ctx, st, messages, onDelta)
+	}
 	endpoint := normalizeChatEndpoint(st.BaseURL)
 	wantStream := onDelta != nil
 	payload := map[string]any{
-		"model": st.Model,
-		"messages": []map[string]string{
-			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": userPrompt},
-		},
-		"temperature": st.Temperature,
-		"stream":      wantStream,
+		"model":    st.Model,
+		"messages": messages,
+
+		"stream": wantStream,
+	}
+	// Several reasoning models reject non-default sampling parameters.
+	if allowsTemperature(st) {
+		payload["temperature"] = st.Temperature
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 
-	client := &http.Client{Timeout: 240 * time.Second}
+	client := apiClient(240 * time.Second)
 	var lastErr error
 
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < attempts; attempt++ {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -948,13 +766,18 @@ func callChatCompletion(ctx context.Context, st storage.AppSettings, systemPromp
 			return "", err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if strings.TrimSpace(st.APIKey) != "" {
+		if st.Provider == "azure-openai" {
+			req.Header.Set("api-key", strings.TrimSpace(st.APIKey))
+		} else if strings.TrimSpace(st.APIKey) != "" {
 			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(st.APIKey))
 		}
 
 		resp, err := client.Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = transportProblem(err)
+			if attempt+1 == attempts {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
@@ -966,7 +789,10 @@ func callChatCompletion(ctx context.Context, st storage.AppSettings, systemPromp
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 			resp.Body.Close()
-			lastErr = fmt.Errorf("API 状态码 %d: %s", resp.StatusCode, truncateStr(string(raw), 240))
+			lastErr = responseError(resp.StatusCode, raw)
+			if attempt+1 == attempts {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
@@ -977,55 +803,35 @@ func callChatCompletion(ctx context.Context, st storage.AppSettings, systemPromp
 		if resp.StatusCode != http.StatusOK {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 			resp.Body.Close()
-			return "", fmt.Errorf("API 错误 (%d): %s", resp.StatusCode, truncateStr(string(raw), 300))
+			return "", responseError(resp.StatusCode, raw)
 		}
 
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		if wantStream && strings.Contains(ct, "text/event-stream") {
-			var sb strings.Builder
-			lastEmit := time.Time{}
-			scanner := bufio.NewScanner(resp.Body)
-			scanner.Buffer(make([]byte, 32*1024), 2*1024*1024)
-			for scanner.Scan() {
-				ln := strings.TrimSpace(scanner.Text())
-				if !strings.HasPrefix(ln, "data:") {
-					continue
-				}
-				data := strings.TrimSpace(strings.TrimPrefix(ln, "data:"))
-				if data == "" || data == "[DONE]" {
-					continue
-				}
-				var chunk struct {
-					Choices []struct {
-						Delta struct {
-							Content string `json:"content"`
-						} `json:"delta"`
-					} `json:"choices"`
-				}
-				if json.Unmarshal([]byte(data), &chunk) == nil && len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
-					sb.WriteString(chunk.Choices[0].Delta.Content)
-					if time.Since(lastEmit) >= 120*time.Millisecond {
-						lastEmit = time.Now()
-						onDelta(sb.String())
-					}
-				}
+		if strings.Contains(ct, "text/event-stream") {
+			if onDelta == nil {
+				onDelta = func(string) {}
 			}
+			result, err := readChatStream(resp.Body, onDelta)
 			resp.Body.Close()
-			final := strings.TrimSpace(sb.String())
-			if final != "" {
-				onDelta(final)
-				return final, nil
+			if ctx.Err() != nil {
+				return "", ctx.Err()
 			}
-			lastErr = errors.New("流式响应返回为空")
-			continue
+			return result, err
 		}
 
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		const limit = 4 * 1024 * 1024
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		resp.Body.Close()
-
+		if err != nil {
+			return "", fmt.Errorf("读取模型响应失败: %w", err)
+		}
+		if len(raw) > limit {
+			return "", errors.New("模型响应超过 4 MB，未保存不完整译文")
+		}
 		var parsed struct {
 			Choices []struct {
-				Message struct {
+				FinishReason string `json:"finish_reason"`
+				Message      struct {
 					Content string `json:"content"`
 				} `json:"message"`
 			} `json:"choices"`
@@ -1037,12 +843,18 @@ func callChatCompletion(ctx context.Context, st storage.AppSettings, systemPromp
 			return "", fmt.Errorf("解析响应失败: %w", err)
 		}
 		if parsed.Error != nil && parsed.Error.Message != "" {
-			return "", errors.New(parsed.Error.Message)
+			return "", configurationError{errors.New("模型服务拒绝请求，请检查密钥、权限和模型名称")}
 		}
 		if len(parsed.Choices) == 0 {
 			return "", errors.New("API 未返回任何 choices 内容")
 		}
+		if err := checkFinishReason(parsed.Choices[0].FinishReason); err != nil {
+			return "", err
+		}
 		res := strings.TrimSpace(parsed.Choices[0].Message.Content)
+		if res == "" {
+			return "", errors.New("模型返回为空")
+		}
 		if onDelta != nil && res != "" {
 			onDelta(res)
 		}
@@ -1051,34 +863,96 @@ func callChatCompletion(ctx context.Context, st storage.AppSettings, systemPromp
 	return "", lastErr
 }
 
+// ValidateAutomatic performs no network requests or process launches.
+func ValidateAutomatic(st storage.AppSettings) error {
+	switch st.EngineMode {
+	case "cli":
+		return ValidateCLISettings(st)
+	case "api":
+		if TranslationOnly(st) {
+			return errors.New("当前服务仅支持翻译。对话、查词和提取术语需要切换到通用模型或 CLI")
+		}
+		return validateAPI(st)
+	default:
+		return errors.New("请先在翻译设置中选择翻译 API 或本机 CLI")
+	}
+}
+
 func callModel(ctx context.Context, st storage.AppSettings, systemPrompt, userPrompt string, onDelta func(string)) (string, error) {
 	if st.EngineMode == "cli" {
 		return callCLI(ctx, st, systemPrompt, userPrompt, onDelta)
 	}
+	if err := ValidateAutomatic(st); err != nil {
+		return "", err
+	}
 	return callChatCompletion(ctx, st, systemPrompt, userPrompt, onDelta)
 }
 
-func TestLLMConnection(ctx context.Context, st storage.AppSettings) (string, int64, error) {
+func CallLLM(ctx context.Context, st storage.AppSettings, systemPrompt, userPrompt string, onDelta func(string)) (string, error) {
+	return callModel(ctx, st, systemPrompt, userPrompt, onDelta)
+}
+
+type ChatTurn struct {
+	Role    string
+	Content string
+}
+
+// The reader owns history. No external session identifiers, implicit resume,
+// or retries. CLI and API receive the same bounded conversation.
+func CallChatSession(ctx context.Context, st storage.AppSettings, system, question string, history []ChatTurn, onDelta func(string)) (string, error) {
 	if st.EngineMode == "cli" {
-		if err := ValidateCLISettings(st); err != nil {
+		var prompt strings.Builder
+		for _, turn := range history {
+			role := "读者"
+			if turn.Role == "assistant" {
+				role = "助手"
+			}
+			fmt.Fprintf(&prompt, "%s：%s\n", role, turn.Content)
+		}
+		prompt.WriteString(question)
+		return callCLI(ctx, st, system, prompt.String(), onDelta)
+	}
+	if err := ValidateAutomatic(st); err != nil {
+		return "", err
+	}
+	msgs := make([]map[string]string, 0, len(history)+2)
+	msgs = append(msgs, map[string]string{"role": "system", "content": system})
+	for _, turn := range history {
+		role := "user"
+		if turn.Role == "assistant" {
+			role = "assistant"
+		}
+		msgs = append(msgs, map[string]string{"role": role, "content": turn.Content})
+	}
+	msgs = append(msgs, map[string]string{"role": "user", "content": question})
+	return callChatMessages(ctx, st, msgs, onDelta, 1)
+}
+
+func TestLLMConnection(ctx context.Context, st storage.AppSettings) (string, int64, error) {
+	start := time.Now()
+	if st.EngineMode == "api" {
+		if err := ValidateTranslation(st); err != nil {
 			return "", 0, err
 		}
-	} else if strings.TrimSpace(st.BaseURL) == "" || strings.TrimSpace(st.Model) == "" {
-		return "", 0, errors.New("请填写 Base URL 和模型名称")
+		example := sampleText(st)
+		var reply string
+		var err error
+		if TranslationOnly(st) {
+			var rows []string
+			rows, err = translateTextList(ctx, st, nil, []string{example})
+			if err == nil {
+				reply = rows[0]
+			}
+		} else {
+			reply, err = CallChatSession(ctx, st, "请将下一句话翻译成"+st.TargetLang+"，只输出译文。", example, nil, nil)
+		}
+		return reply, time.Since(start).Milliseconds(), err
 	}
-	start := time.Now()
-	reply, err := callModel(
-		ctx,
-		st,
-		"You are a book translation assistant. Reply concisely with ONLY the Chinese translation, no quotes or notes.",
-		"请将“Cinema is sculpting in time.”译为简体中文（仅输出译文）。",
-		nil,
-	)
-	ms := time.Since(start).Milliseconds()
+	reply, err := CallChatSession(ctx, st, "只回答简短中文。", "请仅回复「连接成功」。", nil, func(string) {})
 	if err != nil {
-		return "", ms, err
+		return "", 0, err
 	}
-	return reply, ms, nil
+	return reply, time.Since(start).Milliseconds(), nil
 }
 
 func truncateStr(s string, maxRunes int) string {
@@ -1140,7 +1014,7 @@ func FormatGlossaryText(entries []storage.GlossaryEntry) string {
 var reParenGloss = regexp.MustCompile(`（[^）]{1,45}）|\([^)]{1,45}\)`)
 
 func RunBookQA(store *storage.Store, bookID string) (*storage.QAReport, error) {
-	book, err := store.GetBook(bookID)
+	book, chapters, err := store.Snapshot(bookID)
 	if err != nil {
 		return nil, err
 	}
@@ -1149,11 +1023,9 @@ func RunBookQA(store *storage.Store, bookID string) (*storage.QAReport, error) {
 		Issues: []storage.QAIssue{},
 	}
 
-	for _, csum := range book.Chapters {
-		ch, err := store.GetChapter(bookID, csum.Number)
-		if err != nil {
-			continue
-		}
+	terms := indexGlossary(book.Glossary)
+	for i := range chapters {
+		ch := &chapters[i]
 		for _, blk := range ch.Blocks {
 			if !storage.IsTranslatableBlock(blk) {
 				continue
@@ -1167,7 +1039,7 @@ func RunBookQA(store *storage.Store, bookID string) (*storage.QAReport, error) {
 			rep.TranslatedCount++
 
 			// 1. Glossary adherence check
-			hits := matchGlossary(book.Glossary, blk.Orig)
+			hits := terms.match(blk.Orig)
 			for _, h := range hits {
 				rep.GlossaryHits++
 				// Strip《》from target when comparing flexible title citations

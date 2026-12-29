@@ -1,10 +1,7 @@
 package exporter
 
 import (
-	"archive/zip"
-	"bytes"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -13,43 +10,28 @@ import (
 )
 
 func BuildMarkdownZip(store *storage.Store, bookID string, bilingual bool) ([]byte, string, error) {
-	book, err := store.GetBook(bookID)
-	if err != nil {
-		return nil, "", err
-	}
-	titleMain := strings.TrimSpace(book.TitleZh)
-	if titleMain == "" {
-		titleMain = book.TitleOrig
-	}
-	suffix := "_zh_md"
-	if bilingual {
-		suffix = "_bilingual_md"
-	}
+	return buildBytes(store, bookID, bilingual, true)
+}
 
-	bookDir := store.BookDir(bookID)
-	imgsDir := filepath.Join(bookDir, "imgs")
-
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-
-	addFile := func(name string, data []byte) {
-		if w, err := zw.Create(name); err == nil {
-			_, _ = w.Write(data)
-		}
-	}
-
+func (p *publication) markdownFiles(ar *archive) error {
+	book, bilingual := p.book, p.bilingual
+	imgsDir := filepath.Join(p.dir, "imgs")
 	if len(book.Glossary) > 0 {
-		addFile("glossary.txt", []byte(translator.FormatGlossaryText(book.Glossary)))
+		ar.add("glossary.txt", []byte(translator.FormatGlossaryText(book.Glossary)))
 	}
 
 	usedImgs := map[string]bool{}
 	var complete []string
+	suffix := ".zh.md"
+	if p.original {
+		suffix = ".md"
+	}
 
-	for _, csum := range book.Chapters {
-		ch, err := store.GetChapter(bookID, csum.Number)
-		if err != nil {
-			continue
+	for i := range p.chapters {
+		if ar.err != nil {
+			return ar.err
 		}
+		ch := &p.chapters[i]
 		chapTitle := strings.TrimSpace(ch.TitleZh)
 		if chapTitle == "" {
 			chapTitle = ch.TitleOrig
@@ -79,7 +61,10 @@ func BuildMarkdownZip(store *storage.Store, bookID string, bilingual bool) ([]by
 				} else {
 					md.WriteString(textMain + "\n\n")
 				}
-			case "blockquote":
+			case "blockquote", "footnote":
+				if blk.Type == "footnote" {
+					md.WriteString("> [!NOTE]\n")
+				}
 				for _, ln := range strings.Split(textMain, "\n") {
 					md.WriteString("> " + ln + "\n")
 				}
@@ -108,23 +93,19 @@ func BuildMarkdownZip(store *storage.Store, bookID string, bilingual bool) ([]by
 		}
 
 		content := strings.TrimSpace(md.String()) + "\n"
-		fname := fmt.Sprintf("%02d_%s.zh.md", ch.Number, sanitizeFileName(chapTitle))
-		addFile(fname, []byte(content))
+		fname := fmt.Sprintf("%02d_%s%s", ch.Number, sanitizeFileName(chapTitle), suffix)
+		ar.add(fname, []byte(content))
 		complete = append(complete, strings.TrimSpace(content))
 	}
 
 	if len(complete) > 0 {
-		addFile("complete.zh.md", []byte(strings.Join(complete, "\n\n---\n\n")+"\n"))
+		ar.add("complete"+suffix, []byte(strings.Join(complete, "\n\n---\n\n")+"\n"))
 	}
 
 	for imgName := range usedImgs {
-		if raw, err := os.ReadFile(filepath.Join(imgsDir, imgName)); err == nil && len(raw) > 0 {
-			addFile("imgs/"+imgName, raw)
+		if _, err := ar.image(imgsDir, imgName, "imgs/"); err != nil {
+			return err
 		}
 	}
-
-	if err := zw.Close(); err != nil {
-		return nil, "", err
-	}
-	return buf.Bytes(), sanitizeFileName(titleMain) + suffix + ".zip", nil
+	return ar.err
 }

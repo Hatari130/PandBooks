@@ -75,7 +75,7 @@ func normForCompare(s string) string {
 func isFrontOrNavTitle(title string) bool {
 	c := normForCompare(title)
 	switch c {
-	case "cover", "表紙", "カバー", "目次", "contents", "tableofcontents", "toc",
+	case "cover", "封面", "扉页", "扉頁", "目录", "目錄", "表紙", "カバー", "目次", "contents", "tableofcontents", "toc",
 		"扉", "中扉", "口絵", "titlepage", "halftitle", "frontispiece", "navigation":
 		return true
 	}
@@ -122,27 +122,10 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 	}
 	defer zr.Close()
 
-	files := make(map[string]*zip.File, len(zr.File))
-	for _, f := range zr.File {
-		files[path.Clean(strings.ReplaceAll(f.Name, "\\", "/"))] = f
-	}
-
-	readZip := func(name string) ([]byte, error) {
-		f, ok := files[path.Clean(name)]
-		if !ok {
-			return nil, os.ErrNotExist
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		defer rc.Close()
-		return io.ReadAll(rc)
-	}
-
+	arc := newEPUBArchive(&zr.Reader, bookDir)
 	// 1. Locate OPF via META-INF/container.xml
 	opfPath := ""
-	if raw, err := readZip("META-INF/container.xml"); err == nil {
+	if raw, err := arc.read("META-INF/container.xml"); err == nil {
 		dec := newPermissiveDecoder(raw)
 		for {
 			tok, err := dec.Token()
@@ -152,7 +135,7 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 			if se, ok := tok.(xml.StartElement); ok && se.Name.Local == "rootfile" {
 				for _, a := range se.Attr {
 					if a.Name.Local == "full-path" && a.Value != "" {
-						opfPath = a.Value
+						opfPath = arc.resolve("", a.Value)
 						break
 					}
 				}
@@ -160,7 +143,7 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 		}
 	}
 	if opfPath == "" {
-		for name := range files {
+		for name := range arc.files {
 			if strings.HasSuffix(strings.ToLower(name), ".opf") {
 				opfPath = name
 				break
@@ -175,7 +158,7 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 	if opfDir == "." {
 		opfDir = ""
 	}
-	opfRaw, err := readZip(opfPath)
+	opfRaw, err := arc.read(opfPath)
 	if err != nil {
 		return EPUBMetadata{}, nil, err
 	}
@@ -195,8 +178,11 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 	dec := newPermissiveDecoder(opfRaw)
 	for {
 		tok, err := dec.Token()
-		if err != nil {
+		if err == io.EOF {
 			break
+		}
+		if err != nil {
+			return EPUBMetadata{}, nil, fmt.Errorf("解析 EPUB 清单 %q 失败: %w", opfPath, err)
 		}
 		se, ok := tok.(xml.StartElement)
 		if !ok {
@@ -259,8 +245,9 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 		}
 	}
 
-	imgsDir := filepath.Join(bookDir, "imgs")
-	_ = os.MkdirAll(imgsDir, 0o755)
+	if err := os.MkdirAll(arc.imgsDir, 0o755); err != nil {
+		return EPUBMetadata{}, nil, fmt.Errorf("准备插图目录失败: %w", err)
+	}
 
 	// 2. Extract cover image
 	var coverHref string
@@ -276,19 +263,21 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 		}
 	}
 	if coverHref != "" {
-		fullCover := path.Clean(path.Join(opfDir, coverHref))
-		if raw, err := readZip(fullCover); err == nil && len(raw) > 0 {
-			_ = os.WriteFile(filepath.Join(bookDir, "cover.img"), raw, 0o644)
+		fullCover := arc.resolve(opfDir, coverHref)
+		if err := arc.extract(fullCover, filepath.Join(bookDir, "cover.img")); err != nil {
+			if !os.IsNotExist(err) {
+				return EPUBMetadata{}, nil, fmt.Errorf("保存封面失败: %w", err)
+			}
+		} else {
 			meta.HasCover = true
 		}
 	}
-
 	// 3. Parse ordered TOC entries (EPUB 3 <nav epub:type="toc"> preferred, fallback to toc.ncx)
 	var tocList []tocItem
 	for _, it := range manifest {
 		if strings.Contains(" "+it.Properties+" ", " nav ") {
-			navFull := path.Clean(path.Join(opfDir, it.Href))
-			if raw, err := readZip(navFull); err == nil {
+			navFull := arc.resolve(opfDir, it.Href)
+			if raw, err := arc.read(navFull); err == nil {
 				tocList = parseNavTOC(raw, path.Dir(navFull))
 			}
 			if len(tocList) > 0 {
@@ -299,8 +288,8 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 	if len(tocList) == 0 {
 		for _, it := range manifest {
 			if it.MediaType == "application/x-dtbncx+xml" {
-				ncxFull := path.Clean(path.Join(opfDir, it.Href))
-				if raw, err := readZip(ncxFull); err == nil {
+				ncxFull := arc.resolve(opfDir, it.Href)
+				if raw, err := arc.read(ncxFull); err == nil {
 					tocList = parseNCXTOC(raw, path.Dir(ncxFull))
 				}
 				if len(tocList) > 0 {
@@ -319,6 +308,7 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 		if t == "" || entry.Href == "" {
 			continue
 		}
+		entry.Href = arc.resolve("", entry.Href)
 		if isStopMatterTitle(t) {
 			stopHrefSet[entry.Href] = true
 			continue
@@ -336,10 +326,13 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 	var spinePaths []string
 	for _, idref := range spineIDs {
 		it, ok := manifest[idref]
-		if !ok || !strings.Contains(it.MediaType, "html") {
+		if !ok {
+			return EPUBMetadata{}, nil, fmt.Errorf("EPUB 阅读顺序引用的文件 %q 不在清单中", idref)
+		}
+		if !strings.Contains(it.MediaType, "html") {
 			continue
 		}
-		spinePaths = append(spinePaths, path.Clean(path.Join(opfDir, it.Href)))
+		spinePaths = append(spinePaths, arc.resolve(opfDir, it.Href))
 	}
 
 	var chapters []storage.Chapter
@@ -427,11 +420,10 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 				}
 			}
 
-			rawXHTML, err := readZip(arcPath)
+			md, err := arc.readSpine(arcPath)
 			if err != nil {
-				continue
+				return EPUBMetadata{}, nil, err
 			}
-			md := xhtmlToMarkdown(rawXHTML, path.Dir(arcPath), readZip, imgsDir)
 			if cur != nil {
 				appendBlocksToChapter(cur, md)
 			}
@@ -443,11 +435,10 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 			if isSkipHref(arcPath) {
 				continue
 			}
-			rawXHTML, err := readZip(arcPath)
+			md, err := arc.readSpine(arcPath)
 			if err != nil {
-				continue
+				return EPUBMetadata{}, nil, err
 			}
-			md := xhtmlToMarkdown(rawXHTML, path.Dir(arcPath), readZip, imgsDir)
 			if strings.TrimSpace(md) == "" {
 				continue
 			}
@@ -488,6 +479,8 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 	lang := strings.ToLower(strings.TrimSpace(meta.Language))
 	if strings.HasPrefix(lang, "ja") {
 		meta.Language = "ja"
+	} else if strings.HasPrefix(lang, "zh") {
+		meta.Language = "zh"
 	} else if strings.HasPrefix(lang, "en") {
 		meta.Language = "en"
 	} else {
@@ -499,7 +492,11 @@ func ParseEPUBFile(epubPath, bookDir string) (EPUBMetadata, []storage.Chapter, e
 
 // parseNavTOC parses ONLY the <nav epub:type="toc"> tree (ignoring landmarks/page-list).
 func parseNavTOC(raw []byte, navDir string) []tocItem {
-	tree := parseXMLTree(raw)
+	tree, err := parseXMLTree(raw)
+	if err != nil {
+		// An optional malformed navigation file can fall back to NCX or spine.
+		return nil
+	}
 	var tocNav *domNode
 	var findTOCNav func(n *domNode)
 	findTOCNav = func(n *domNode) {
@@ -633,14 +630,17 @@ type domNode struct {
 	Children []*domNode
 }
 
-func parseXMLTree(raw []byte) *domNode {
+func parseXMLTree(raw []byte) (*domNode, error) {
 	dec := newPermissiveDecoder(raw)
 	root := &domNode{Tag: "root"}
 	stack := []*domNode{root}
 	for {
 		tok, err := dec.Token()
+		if err == io.EOF {
+			return root, nil
+		}
 		if err != nil {
-			break
+			return nil, err
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -664,7 +664,6 @@ func parseXMLTree(raw []byte) *domNode {
 			}
 		}
 	}
-	return root
 }
 
 func findBody(n *domNode) *domNode {
@@ -679,27 +678,10 @@ func findBody(n *domNode) *domNode {
 	return nil
 }
 
-func xhtmlToMarkdown(raw []byte, xhtmlDir string, readZip func(string) ([]byte, error), imgsDir string) string {
-	tree := parseXMLTree(raw)
+func xhtmlToMarkdown(tree *domNode, saveImg func(string) string) string {
 	body := findBody(tree)
 	if body == nil {
 		body = tree
-	}
-
-	saveImg := func(rel string) string {
-		if rel == "" || strings.HasPrefix(rel, "data:") || strings.HasPrefix(rel, "http") {
-			return ""
-		}
-		full := path.Clean(path.Join(xhtmlDir, strings.Split(rel, "#")[0]))
-		base := path.Base(full)
-		if data, err := readZip(full); err == nil && len(data) > 0 {
-			dst := filepath.Join(imgsDir, base)
-			if _, err := os.Stat(dst); os.IsNotExist(err) {
-				_ = os.WriteFile(dst, data, 0o644)
-			}
-			return base
-		}
-		return ""
 	}
 
 	var renderInline func(n *domNode) string

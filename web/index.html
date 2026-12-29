@@ -1,53 +1,125 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark" data-paper="light">
+<html lang="zh-CN" data-theme="light" data-eink="false" data-workspace="library">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PandBooks</title>
+  <title>幕间</title>
+  <link rel="icon" type="image/svg+xml" href="./icons/mujian.svg" />
   <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./reader.css" />
+  <link rel="stylesheet" href="./home.css" />
+  <link rel="stylesheet" href="./companion.css" />
+  <link rel="stylesheet" href="./settings.css" />
 </head>
 <body>
   <div id="app" class="studio-shell">
     <!-- 全局拖拽导入遮罩 -->
     <div id="global-drop-overlay" class="drop-overlay hidden">
       <div class="drop-overlay-card">
-        <div class="drop-title">松开鼠标，导入电子书</div>
-        <div class="drop-sub">支持 PDF / EPUB · 自动提取目录与段落</div>
+        <div class="drop-title">松开鼠标，添加到书架</div>
+        <div class="drop-sub">支持 PDF 和 EPUB，单本不超过 300 MB</div>
       </div>
     </div>
 
-    <!-- 左侧悬浮 Dock 岛 -->
-    <aside class="dock-island">
+    <!-- 可收起的书架 -->
+    <aside id="dock-island" class="dock-island">
       <div class="dock-top">
-        <div class="brand" id="btn-brand-import" title="返回导入工作台">
-          <img src="/logo.png" alt="PandBooks" class="brand-panda-img" />
-          <span class="brand-name">PandBooks</span>
-        </div>
-
-        <button id="btn-new-book" class="dock-add-btn" type="button" title="导入新书 (PDF / EPUB)">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <button class="brand" type="button" id="btn-brand-import" title="返回书房首页" aria-label="幕间，返回书房首页">
+          <img src="/icons/mujian.svg" alt="" class="brand-icon" />
+          <span class="brand-name">幕间</span>
         </button>
+
+        <div class="dock-top-actions">
+          <button id="btn-new-book" class="dock-add-btn" type="button" title="添加书籍（Ctrl + O）" aria-label="添加书籍" aria-keyshortcuts="Control+O">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </button>
+          <button id="btn-toggle-dock" class="dock-collapse-btn" type="button" title="收起 / 展开书架侧边栏">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+        </div>
       </div>
 
       <div class="dock-section-head">
-        <span class="section-title">书架</span>
-        <span id="library-count" class="count-pill">0</span>
+        <span class="shelf-title"><span class="section-title">书架</span><span id="library-count" class="count-pill">0</span></span>
+        <button type="button" id="shelf-home" title="返回我的书房 (Alt+Home)" aria-keyshortcuts="Alt+Home">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="m2 11 10-9 10 9m-2-1v11h-6v-7h-4v7H4V10"/></svg>
+          首页
+        </button>
       </div>
 
+      <button id="library-warning" type="button" class="library-warning hidden"></button>
+      <label id="shelf-search" class="shelf-search" hidden>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5.5 5.5"/></svg>
+        <input type="search" id="shelf-query" placeholder="搜索书名或作者" aria-label="搜索书名或作者" />
+      </label>
       <div id="book-list" class="dock-book-list"></div>
+      <div id="shelf-no-match" hidden>没有找到相关书籍</div>
+
+      <div class="library-nav">
+        <nav id="shelf-filters" aria-label="筛选书架">
+          <button type="button" data-filter="all" aria-pressed="true" aria-label="全部书籍" title="全部书籍">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4v16M7 4v16M11 4v16m4-15 4-1 3 15-4 1z"/></svg>
+            <span>全部书籍</span><small>0</small>
+          </button>
+          <button type="button" data-filter="reading" aria-pressed="false" aria-label="在读" title="在读">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6c-2-2-6-2-10-1v14c4-1 8-1 10 1 2-2 6-2 10-1V5c-4-1-8-1-10 1v14"/></svg>
+            <span>在读</span><small>0</small>
+          </button>
+          <button type="button" data-filter="unread" aria-pressed="false" aria-label="未读" title="未读">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 20a2 2 0 0 1 0-4h13V3H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h14m-2-4v4M8 3v13"/></svg>
+            <span>未读</span><small>0</small>
+          </button>
+          <button type="button" data-filter="finished" aria-pressed="false" aria-label="已读完" title="已读完">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0m-13 0 3 3 5-6"/></svg>
+            <span>已读完</span><small>0</small>
+          </button>
+          <button type="button" data-filter="marked" aria-pressed="false" aria-label="有书签" title="有书签">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v17l-6-4-6 4z"/></svg>
+            <span>有书签</span><small>0</small>
+          </button>
+        </nav>
+        <section id="recent-section" hidden aria-labelledby="recent-title">
+          <h2 id="recent-title">最近阅读</h2>
+          <div id="recent-books"></div>
+        </section>
+      </div>
+      <button type="button" id="home-ai-settings" class="home-link" aria-label="翻译设置">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m10 3 2.2 6L18 11l-5.8 2.2L10 19l-2.2-5.8L2 11l5.8-2L10 3Zm9 11 1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14Z"/></svg>
+        <span>翻译设置</span><small id="home-engine-name"></small>
+      </button>
+
+      <!-- 插件快捷入口栏（根据启用状态自动显隐） -->
+      <div id="dock-plugins-bar" class="dock-plugins-bar hidden">
+        <button id="btn-plugin-ai" class="dock-plugin-btn" type="button" title="打开 AI 伴读" aria-controls="ai-side-panel" aria-expanded="false">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>
+          <span>AI 伴读</span>
+        </button>
+        <button id="btn-plugin-vocab" class="dock-plugin-btn" type="button" title="打开生词本">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h6M9 11h4"/></svg>
+          <span>生词本</span>
+          <span id="vocab-count-badge" class="pill-badge">0</span>
+        </button>
+      </div>
 
       <div class="dock-footer">
-        <button id="btn-open-general-settings" class="dock-util-btn" type="button" title="设置导出目录、数据存储与 PaddleOCR">
+        <button id="btn-open-general-settings" class="dock-util-btn" type="button" title="设置首页、书库、翻译与插件">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>设置</span>
         </button>
 
         <div class="dock-footer-right">
-          <button id="btn-theme-toggle" class="dock-icon-btn" type="button" title="切换暗房 / 浅石主题">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4.2"/><line x1="12" y1="2" x2="12" y2="4.5"/><line x1="12" y1="19.5" x2="12" y2="22"/><line x1="4.9" y1="4.9" x2="6.7" y2="6.7"/><line x1="17.3" y1="17.3" x2="19.1" y2="19.1"/><line x1="2" y1="12" x2="4.5" y2="12"/><line x1="19.5" y1="12" x2="22" y2="12"/><line x1="4.9" y1="19.1" x2="6.7" y2="17.3"/><line x1="17.3" y1="6.7" x2="19.1" y2="4.9"/></svg>
+          <button id="btn-eink" class="dock-util-btn" type="button" aria-pressed="false" aria-label="墨水屏模式" title="开启墨水屏模式">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+              <rect x="4" y="2" width="16" height="20" rx="2.5"/><path d="M8 7h8M8 11h8M8 15h5m-2 4h2"/>
+            </svg>
+            <span>墨水屏</span>
+          </button>
+          <button id="btn-theme-toggle" class="dock-icon-btn" type="button" title="切换至深色界面" aria-label="切换至深色界面">
+            <svg class="moon-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M20.7 13.4A8.8 8.8 0 0 1 10.6 3.3a8.8 8.8 0 1 0 10.1 10.1Z"/></svg>
+            <svg class="sun-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><line x1="12" y1="2" x2="12" y2="4.5"/><line x1="12" y1="19.5" x2="12" y2="22"/><line x1="4.9" y1="4.9" x2="6.7" y2="6.7"/><line x1="17.3" y1="17.3" x2="19.1" y2="19.1"/><line x1="2" y1="12" x2="4.5" y2="12"/><line x1="19.5" y1="12" x2="22" y2="12"/><line x1="4.9" y1="19.1" x2="6.7" y2="17.3"/><line x1="17.3" y1="6.7" x2="19.1" y2="4.9"/></svg>
           </button>
 
-          <button id="btn-open-settings" class="dock-settings-btn" type="button" title="切换翻译引擎与模型">
+          <button id="btn-open-settings" class="dock-settings-btn" type="button" title="切换 AI 工具与模型">
             <span id="dock-cli-icon" class="dock-cli-icon"></span>
             <span id="api-ready-dot" class="status-dot is-warn"></span>
             <span id="engine-badge-text">模型</span>
@@ -56,57 +128,77 @@
       </div>
     </aside>
 
-    <!-- 右侧主工作台浮岛 -->
+    <!-- 主工作台 -->
     <main class="studio-island" id="main-stage">
-      <!-- 视图 1：暗房导入工作台 -->
-      <section id="view-import" class="import-stage">
-        <div class="ambient-glow" aria-hidden="true"></div>
-
-        <div class="import-hero">
-          <h1 class="import-heading">导入外文书，译作一卷精排译本</h1>
-          <p class="import-sub">
-            拖入任意 <strong>PDF</strong> 或 <strong>EPUB</strong>，离线秒解目录与正文段落；接通任意大模型自动按术语表断点续译，随时导出出版级中文与双语对照电子书。
-          </p>
-
-          <label id="dropzone" class="drop-altar" for="file-input">
-            <input id="file-input" type="file" accept=".pdf,.epub,application/pdf,application/epub+zip" class="hidden" />
-            <img src="/logo.png" alt="PandBooks" class="altar-panda-logo" />
-            <div class="altar-copy">
-              <div class="altar-title">拖拽电子书至此处，或点击浏览本地文件</div>
-              <div class="altar-hint">支持英文、日文等多语种专著 · 单文件最高 300 MB</div>
-            </div>
-            <span class="hero-pill-btn altar-cta">选择书籍文件</span>
-          </label>
-
-          <div class="import-dock-bar">
-            <div class="opt-row">
-              <span class="opt-label">解析引擎</span>
-              <div class="pill-seg" id="extract-mode-seg">
-                <button type="button" data-mode="pdf_local" class="seg-btn is-active">离线秒解（文字层 / EPUB）</button>
-                <button type="button" data-mode="paddle_ocr" class="seg-btn">PaddleOCR-VL（纯扫描件）</button>
-              </div>
-            </div>
-
-            <label class="switch-row" for="chk-spread-split">
-              <input type="checkbox" id="chk-spread-split" class="switch-input" />
-              <span class="switch-track"><span class="switch-thumb"></span></span>
-              <span class="switch-text">双页对开扫描件（自动从中缝左右切页）</span>
+      <!-- 书架与续读。选择 PDF 后才弹出导入方式。 -->
+      <section id="view-import" class="home" aria-labelledby="home-title">
+        <div class="home-page">
+          <header class="home-top">
+            <h1 id="home-title">我的书架</h1>
+            <label id="library-search" title="按 Ctrl + F 搜索本地书架">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5.5 5.5"/></svg>
+              <input type="search" id="library-query" placeholder="搜索书名或作者" autocomplete="off" spellcheck="false" aria-keyshortcuts="Control+F" aria-label="搜索书名或作者" />
             </label>
-          </div>
-
-          <div id="upload-progress-box" class="upload-progress hidden">
+            <button type="button" id="dropzone" class="studio-pill-btn" title="添加 PDF 或 EPUB（Ctrl + O）" aria-keyshortcuts="Control+O">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> 添加书籍
+            </button>
+          </header>
+          <input id="file-input" type="file" accept=".pdf,.epub,application/pdf,application/epub+zip" hidden />
+          <div id="upload-progress-box" class="upload-progress hidden" role="status">
             <div class="upload-progress-top">
-              <span id="upload-status-label">正在解析书籍…</span>
+              <span id="upload-status-label">正在添加书籍…</span>
               <span id="upload-pct-label" class="mono-num">0%</span>
             </div>
-            <div class="progress-track">
-              <div id="upload-progress-bar" class="progress-fill" style="width: 0%"></div>
+            <div class="progress-track"><div id="upload-progress-bar" class="progress-fill"></div></div>
+          </div>
+          <p id="import-error" role="alert" hidden></p>
+
+
+          <div id="reading-feature" hidden>
+            <img class="home-art" src="./book-pages.webp" alt="" draggable="false" />
+            <button type="button" id="continue-book" hidden>
+              <strong id="continue-title"></strong>
+              <span id="continue-meta"></span>
+              <span class="continue-progress">
+                <span class="progress-track"><span class="progress-fill"></span></span>
+                <span id="continue-percent"></span>
+              </span>
+              <span class="home-cta">继续阅读 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></span>
+            </button>
+            <div id="library-empty" hidden>
+              <h2>书架上还没有书</h2>
+              <p>把 PDF 或 EPUB 拖到这里，或按 <kbd>Ctrl + O</kbd> 选书。</p>
             </div>
           </div>
+
+          <section id="collection" hidden aria-labelledby="collection-title">
+            <div class="collection-bar">
+              <h2 id="collection-title">全部书籍</h2>
+              <span id="collection-count" aria-live="polite"></span>
+              <label class="collection-sort">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h11M4 18h6"/></svg>
+                <select id="shelf-sort" aria-label="书架排序">
+                  <option value="added">最近添加</option>
+                  <option value="read">最近阅读</option>
+                  <option value="title">按书名</option>
+                </select>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </label>
+              <div id="shelf-views" role="group" aria-label="书架视图">
+                <button type="button" data-view="covers" title="封面视图" aria-label="封面视图" aria-pressed="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg></button>
+                <button type="button" data-view="list" title="列表视图" aria-label="列表视图" aria-pressed="false"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h1m4 0h11M4 12h1m4 0h11M4 19h1m4 0h11"/></svg></button>
+              </div>
+            </div>
+            <div id="shelf-books" data-view="covers"></div>
+            <div id="collection-empty" hidden>
+              <p></p>
+              <button type="button" class="studio-pill-btn">查看全部书籍</button>
+            </div>
+          </section>
         </div>
       </section>
 
-      <!-- 视图 2：暗房浮岛 + 纯净白纸精读工作台 -->
+      <!-- 阅读与翻译工作台 -->
       <section id="view-book" class="book-stage hidden">
         <!-- 顶部悬浮指令条（单行极简排版，无断行拥挤） -->
         <header class="book-topbar">
@@ -141,6 +233,12 @@
 
           <div class="book-topbar-actions">
             <div class="ghost-tool-group">
+              <button type="button" id="btn-find" class="ghost-tool-btn read-only" title="查找全书原文 (Ctrl+F)">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><span>查找</span>
+              </button>
+              <button type="button" id="btn-bookmark" class="ghost-tool-btn read-only" aria-pressed="false" title="添加或移除当前位置的书签 (Ctrl+D)">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-5-7 5V4a1 1 0 0 1 1-1Z"/></svg><span>书签</span>
+              </button>
               <button id="btn-open-glossary" class="ghost-tool-btn" type="button" title="全书术语表">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
                 <span>术语表</span>
@@ -153,15 +251,18 @@
               </button>
 
               <div class="dropdown">
-                <button id="btn-export-menu" class="ghost-tool-btn" type="button" title="导出译本">
+                <button id="btn-export-menu" class="ghost-tool-btn" type="button" title="导出电子书">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                   <span>导出</span>
                 </button>
                 <div id="export-dropdown-panel" class="dropdown-menu hidden">
-                  <button type="button" data-export="epub_zh">导出中文精排 EPUB (.epub)</button>
+                  <button type="button" data-export="epub_orig">原文重排 EPUB (.epub)</button>
+                  <button type="button" data-export="md_orig">原文分章 Markdown (.zip)</button>
+                  <div class="dropdown-sep"></div>
+                  <button type="button" data-export="epub_zh">导出译文精排 EPUB (.epub)</button>
                   <button type="button" data-export="epub_bi">导出双语对照 EPUB (.epub)</button>
                   <div class="dropdown-sep"></div>
-                  <button type="button" data-export="md_zh">导出分章中文 Markdown (.zip)</button>
+                  <button type="button" data-export="md_zh">导出分章译文 Markdown (.zip)</button>
                   <button type="button" data-export="md_bi">导出分章双语 Markdown (.zip)</button>
                 </div>
               </div>
@@ -169,6 +270,10 @@
 
             <span class="topbar-divider" aria-hidden="true"></span>
 
+            <div class="pill-seg compact" id="workspace-seg" role="group" aria-label="工作模式">
+              <button type="button" id="btn-workspace-read" class="seg-btn is-active" data-workspace-mode="read" aria-pressed="true" title="阅读模式，查看原文、译文或对照">阅读</button>
+              <button type="button" id="btn-reader-workspace" class="seg-btn" data-workspace-mode="translate" aria-pressed="false" title="翻译模式，翻译和校订书稿">翻译</button>
+            </div>
             <button id="btn-translate-book" class="hero-pill-btn" type="button">
               <span>▶ 开始翻译</span>
             </button>
@@ -182,17 +287,37 @@
         <!-- 解析中 / 扫描件提醒状态条 -->
         <div id="book-parse-alert" class="parse-alert hidden">
           <div id="book-parse-msg" class="parse-alert-text"></div>
+          <button id="btn-local-scan" class="hero-pill-btn sm hidden" type="button">本机扫描重排</button>
           <button id="btn-switch-ocr" class="hero-pill-btn sm hidden" type="button">使用 PaddleOCR-VL 云端识别</button>
+        </div>
+
+        <div id="translation-recovery" class="parse-alert hidden">
+          <span id="translation-recovery-text" class="parse-alert-text" role="status"></span>
+          <button id="btn-retry-failed" class="studio-pill-btn sm" type="button" title="逐段补译全书失败段，跳过已译、已校订和尚未开始的段落">只补失败段</button>
         </div>
 
         <!-- 主阅读区：左侧浮动章节目录 + 右侧悬浮纸面画布 -->
         <div class="studio-workspace">
           <aside id="chapter-rail" class="chapter-rail">
             <div class="rail-header">
-              <span class="section-title">目录</span>
-              <button id="btn-reparse-toc" class="rail-action-btn" type="button" title="按最新目录引擎重新识别本书章节">↻ 重识</button>
+              <div class="reader-tabs">
+                <button type="button" data-tab="contents" class="is-active">目录</button>
+                <button type="button" data-tab="marks" class="read-only">书签</button>
+              </div>
+              <div class="reparse-actions">
+                <button id="btn-reparse-toc" class="rail-action-btn" type="button" title="按上次方式重新识别本书章节">↻ 重识</button>
+                <button id="btn-reparse-options" class="rail-action-btn hidden" type="button" title="选择文字层、中文 OCR 或单双页" aria-label="PDF 重识选项">
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 6l5 5 5-5"/></svg>
+                </button>
+              </div>
             </div>
             <div id="chapter-list" class="chapter-list"></div>
+            <div id="reader-marks" class="reader-list hidden" aria-label="书签列表"></div>
+            <section id="reader-find" class="reader-find hidden">
+              <input id="reader-query" type="search" maxlength="128" placeholder="查找本书原文" aria-label="查找本书原文"/>
+              <div id="reader-hit-count" role="status"></div>
+              <div id="reader-hits" class="reader-list"></div>
+            </section>
           </aside>
 
           <div class="paper-stage">
@@ -203,16 +328,14 @@
               </div>
 
               <div class="paper-controls">
-                <div class="pill-seg compact" id="reader-mode-seg">
-                  <button type="button" data-rmode="bilingual" class="seg-btn is-active">双语对照</button>
-                  <button type="button" data-rmode="zh_focus" class="seg-btn">沉浸中文</button>
-                  <button type="button" data-rmode="orig_only" class="seg-btn">仅看原文</button>
+                <div class="pill-seg compact" id="reader-mode-seg" role="group" aria-label="正文显示">
+                  <button type="button" data-rmode="orig_only" class="seg-btn is-active" aria-pressed="true" title="只看原文">原文</button>
+                  <button type="button" data-rmode="zh_focus" class="seg-btn" aria-pressed="false" title="只看译文">译文</button>
+                  <button type="button" data-rmode="bilingual" class="seg-btn" aria-pressed="false" title="双语对照">对照</button>
                 </div>
-
-                <button id="btn-paper-tone" class="studio-pill-btn sm" type="button" title="切换阅读纸张明暗（亮白纸 / 暗房墨页）">
-                  纸面: 暖白
-                </button>
-
+                <button id="btn-reader-style" type="button" class="ghost-tool-btn" aria-label="正文排版" aria-controls="reader-style" aria-expanded="false" title="字体、字号、行距和版心"><b>Aa</b><span>排版</span></button>
+                <button id="btn-source-page" type="button" class="ghost-tool-btn read-only" title="查看对应的 PDF 扫描页">对照原页</button>
+                <button id="btn-reader-focus" type="button" class="ghost-tool-btn read-only" title="专注阅读 (F)，按 Esc 返回">专注</button>
                 <button id="btn-translate-chapter" class="studio-pill-btn sm accent-outline" type="button">译本章</button>
               </div>
             </div>
@@ -220,6 +343,11 @@
             <div class="paper-scroll-outer" id="blocks-scroll">
               <article id="paper-sheet" class="paper-sheet"></article>
             </div>
+            <footer id="reader-footer" class="reader-footer read-only">
+              <button type="button" id="btn-prev-chapter" title="上一章 (←)">‹ 上一章</button>
+              <div class="read-progress"><span id="reader-location"></span><div class="progress-track slim"><div class="progress-fill" id="reader-progress"></div></div></div>
+              <button type="button" id="btn-next-chapter" title="下一章 (→)">下一章 ›</button>
+            </footer>
           </div>
         </div>
       </section>
@@ -234,6 +362,51 @@
       </div>
     </main>
 
+    <!-- 右侧常驻停靠栏：AI 伴读助手（与阅读区并排，不遮挡正文） -->
+    <aside id="ai-side-panel" class="ai-side-panel hidden">
+    </aside>
+
+    <dialog id="pdf-import-dialog" aria-labelledby="extract-label" aria-describedby="pdf-file-name">
+      <form id="pdf-import-form">
+        <header>
+          <h2 id="extract-label">PDF 导入方式</h2>
+          <button type="button" id="pdf-close" class="studio-icon-btn" aria-label="关闭"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
+        </header>
+        <p class="pdf-file"><bdi id="pdf-file-name"></bdi><span id="pdf-file-size"></span></p>
+        <fieldset id="extract-mode-seg" aria-labelledby="extract-label">
+          <label>
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6c-2-2-6-2-10-1v14c4-1 8-1 10 1 2-2 6-2 10-1V5c-4-1-8-1-10 1v14"/></svg>
+            <span><strong>本机自动</strong><small>优先使用原文，中文扫描页自动识别</small></span>
+            <input type="radio" name="method" value="pdf_local" checked />
+          </label>
+          <label>
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8V4h5m8 0h5v4m0 8v4h-5m-8 0H3v-4M7 9h10m-5 0v7m-2 0h4"/></svg>
+            <span><strong>中文扫描重排</strong><small>忽略现有文字层，适合中文扫描件或乱码页</small></span>
+            <input type="radio" name="method" value="scan_local" />
+          </label>
+          <label>
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18H6a4.5 4.5 0 1 1 .2-9A6.2 6.2 0 0 1 18 8.5a4.8 4.8 0 0 1 0 9.5h-1m-5 2v-9m-3.5 3.5L12 11l3.5 3.5"/></svg>
+            <span><strong>云端 OCR</strong><small>将 PDF 上传到 PaddleOCR 识别</small></span>
+            <input type="radio" name="method" value="paddle_ocr" />
+          </label>
+        </fieldset>
+        <label class="switch-row" id="pdf-spread" for="chk-spread-split" title="一张扫描图包含左右两页时，沿中缝分开">
+          <input type="checkbox" id="chk-spread-split" class="switch-input" />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="switch-text">拆分左右双页</span>
+        </label>
+        <div class="mode-feedback">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 3 6q0 12 9 16 9-4 9-16zM8 12l3 3 5-6"/></svg>
+          <span id="import-mode-note" role="status"></span>
+          <button type="button" id="configure-ocr" hidden>设置令牌</button>
+        </div>
+        <footer>
+          <button type="button" id="pdf-cancel" class="studio-pill-btn">取消</button>
+          <button type="submit" id="pdf-confirm" class="hero-pill-btn" autofocus>添加到书架</button>
+        </footer>
+      </form>
+    </dialog>
+
     <!-- 抽屉遮罩 -->
     <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
 
@@ -243,13 +416,49 @@
         <div class="drawer-title">设置</div>
         <button class="drawer-close" data-close-drawer type="button">×</button>
       </div>
-      <div class="drawer-tab-bar" id="settings-tab-bar">
+      <div class="drawer-tab-bar three-tabs" id="settings-tab-bar">
         <button type="button" data-stab="general" class="drawer-tab is-active">目录与 OCR</button>
-        <button type="button" data-stab="engine" class="drawer-tab">翻译引擎</button>
+        <button type="button" data-stab="engine" class="drawer-tab">翻译与 AI</button>
+        <button type="button" data-stab="plugins" class="drawer-tab">插件</button>
       </div>
       <div class="drawer-body">
         <!-- 标签 1：导出目录、数据存储、PaddleOCR、托盘 -->
         <div id="settings-tab-general" class="settings-tab-pane">
+          <section class="storage-card" aria-labelledby="storage-title">
+            <div class="storage-card-head">
+              <span class="storage-card-title" id="storage-title">我的书库</span>
+              <span id="storage-mode-badge" class="storage-mode-pill">默认</span>
+              <button id="storage-refresh" class="inline-link-btn" type="button">刷新用量</button>
+            </div>
+            <div id="storage-size-text" class="storage-sizes" role="status">正在统计本机用量…</div>
+            <div class="usage-bar" aria-hidden="true"><i id="usage-sources"></i><i id="usage-text"></i><i id="usage-plugins"></i><i id="usage-exports"></i></div>
+            <dl class="usage-pairs">
+              <div><dt>原书文件</dt><dd id="size-sources">—</dd></div>
+              <div><dt>正文与进度</dt><dd id="size-text">—</dd></div>
+              <div><dt>插件与记录</dt><dd id="size-plugins">—</dd></div>
+              <div><dt>库内导出</dt><dd id="size-exports">—</dd></div>
+            </dl>
+            <div id="storage-path-text" class="storage-path">—</div>
+            <div class="storage-actions">
+              <button id="btn-storage-open" class="studio-pill-btn sm" type="button">打开书库</button>
+              <button id="btn-storage-pick" class="studio-pill-btn sm" type="button">更改目录…</button>
+              <button id="btn-storage-portable" class="studio-pill-btn sm" type="button" title="将书库迁至程序同级的 PandBooks-Data 目录">迁至便携目录</button>
+            </div>
+          </section>
+          <hr class="drawer-sep" />
+          <section class="storage-card" aria-labelledby="cache-title">
+            <div class="storage-card-head">
+              <span class="storage-card-title" id="cache-title">可清理缓存</span>
+              <strong id="cache-size">—</strong>
+              <button id="cache-plan" class="inline-link-btn" type="button" disabled>下次启动清理</button>
+            </div>
+            <p id="cache-status" class="settings-note" role="status">只清网页和渲染缓存，保留书籍、登录状态和个人设置。</p>
+            <details class="storage-details">
+              <summary>本机路径与空间明细</summary>
+              <div id="storage-breakdown"></div>
+            </details>
+          </section>
+          <hr class="drawer-sep" />
           <div class="storage-card">
             <div class="storage-card-head">
               <span class="storage-card-title">导出目录</span>
@@ -259,33 +468,24 @@
               <input id="set-exports-dir" type="text" placeholder="默认随书库目录（exports）" />
               <button id="btn-pick-exports" class="studio-pill-btn sm" type="button">选择…</button>
             </div>
-          </div>
-
-          <hr class="drawer-sep" />
-
-          <div class="storage-card">
-            <div class="storage-card-head">
-              <span class="storage-card-title">书库与缓存</span>
-              <span id="storage-mode-badge" class="storage-mode-pill">默认</span>
-            </div>
-            <div id="storage-path-text" class="storage-path" title="">—</div>
-            <div id="storage-size-text" class="storage-sizes">书库 0 MB · 缓存 0 MB</div>
-            <div class="storage-actions">
-              <button id="btn-storage-portable" class="studio-pill-btn sm accent-outline" type="button" title="将数据迁至 PandBooks.exe 同级 PandBooks-Data 目录，方便整包拷走">迁至便携目录</button>
-              <button id="btn-storage-pick" class="studio-pill-btn sm" type="button" title="迁移书库至任意盘符">更改目录…</button>
-              <button id="btn-storage-open" class="studio-pill-btn sm" type="button">打开</button>
-            </div>
+            <span id="exports-location" class="settings-note"></span>
           </div>
 
           <hr class="drawer-sep" />
 
           <div class="field">
             <div class="storage-card-head">
-              <label for="set-paddle-token">PaddleOCR-VL API Token（纯扫描 PDF 识别）</label>
+              <label for="set-paddle-token">云端 OCR 令牌（可选）</label>
               <button id="btn-paddle-quota" class="inline-link-btn" type="button" title="在系统默认浏览器中打开百度 AI Studio 查看实时剩余页数">查看官方额度 ↗</button>
             </div>
             <input id="set-paddle-token" type="password" placeholder="粘贴百度 AI Studio Access Token" autocomplete="off" />
           </div>
+
+          <label class="switch-row" for="set-home-launch">
+            <input type="checkbox" id="set-home-launch" class="switch-input" />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text">启动时显示书房首页</span>
+          </label>
 
           <label class="switch-row" for="set-min-tray">
             <input type="checkbox" id="set-min-tray" class="switch-input" checked />
@@ -297,24 +497,40 @@
         <!-- 标签 2：翻译引擎与模型参数 -->
         <div id="settings-tab-engine" class="settings-tab-pane hidden">
           <div class="pill-seg full-seg" id="engine-mode-seg">
-            <button type="button" data-emode="cli" class="seg-btn is-active">本机 CLI</button>
-            <button type="button" data-emode="api" class="seg-btn">API 接口</button>
+            <button type="button" data-emode="api" class="seg-btn is-active">翻译 API</button>
+            <button type="button" data-emode="cli" class="seg-btn">本机 CLI</button>
           </div>
 
-          <!-- 模式 A：本机 CLI 直连 -->
-          <div id="panel-engine-cli" class="engine-panel">
-            <div id="cli-cards" class="cli-card-grid"></div>
-
-            <div class="field-grid">
-              <div class="field">
-                <label for="set-cli-model">模型</label>
-                <input id="set-cli-model" type="text" placeholder="默认（如 sonnet）" />
+          <div id="panel-engine-cli" class="engine-panel hidden">
+            <div class="connection-overview">
+              <div class="storage-card-head">
+                <strong id="connection-title">本机 CLI</strong>
+                <button id="scan-programs" class="inline-link-btn" type="button">重新检测</button>
               </div>
-              <div class="field">
-                <label for="set-target-lang">目标语言</label>
-                <input id="set-target-lang" type="text" value="简体中文" />
-              </div>
+              <p class="settings-note" id="connection-summary" role="status"></p>
+              <button type="button" class="inline-link-btn" id="connection-plugins" hidden>查看 AI 伴读插件 →</button>
             </div>
+            <div class="storage-card-head">
+              <span id="cli-detected-summary" class="storage-card-title">查找本机命令行工具…</span>
+              <button id="btn-rescan-agents" class="inline-link-btn" type="button" title="重新检查程序并从本机配置读取模型名称，不启动 CLI">刷新程序与模型</button>
+            </div>
+            <div id="cli-cards" class="cli-card-grid"></div>
+            <div id="cli-uninstalled-note" class="cli-uninstalled-note hidden"></div>
+            <div class="connection-note">
+              <strong id="cli-connection-title"></strong>
+              <p id="cli-connection-note"></p>
+              <button type="button" class="inline-link-btn" id="cli-use-api">改用翻译 API →</button>
+            </div>
+
+            <div class="field">
+              <div class="storage-card-head">
+                <label for="set-cli-model-select">模型</label>
+                <span id="cli-model-count-hint" class="cli-model-hint"></span>
+              </div>
+              <select id="set-cli-model-select"></select>
+              <input id="set-cli-model-custom" type="text" class="hidden" placeholder="输入自定义模型 ID（留空则跟随默认）" />
+            </div>
+
 
             <div id="custom-cli-wrap" class="field hidden">
               <label for="set-cli-command">命令模板</label>
@@ -323,32 +539,76 @@
           </div>
 
           <!-- 模式 B：HTTP API 接口 -->
-          <div id="panel-engine-api" class="engine-panel hidden">
-            <div id="preset-chips" class="chip-row"></div>
-
-            <div class="field">
-              <label for="set-base-url">Base URL</label>
-              <input id="set-base-url" type="text" placeholder="https://api.deepseek.com/v1" />
+          <div id="panel-engine-api" class="engine-panel">
+            <div class="field api-service">
+              <div class="storage-card-head">
+                <label for="set-provider">翻译服务</label>
+                <button type="button" id="provider-guide" class="inline-link-btn" hidden>查看官方说明 ↗</button>
+              </div>
+              <select id="set-provider"></select>
+              <div id="preset-chips" class="chip-row" aria-label="常用翻译服务"></div>
+              <p id="provider-hint" class="settings-note" hidden></p>
             </div>
-
-            <div class="field-grid">
-              <div class="field">
+            <div class="field" id="api-endpoint">
+              <label for="set-base-url">接口地址</label>
+              <input id="set-base-url" type="text" autocomplete="off" spellcheck="false" placeholder="https://…" />
+            </div>
+            <div id="api-id-wrap" class="field" hidden>
+              <label for="set-api-id">应用 ID</label>
+              <input id="set-api-id" type="text" autocomplete="off" spellcheck="false" />
+            </div>
+            <div class="field api-secret">
+              <div class="storage-card-head">
                 <label for="set-api-key">API Key</label>
-                <input id="set-api-key" type="password" placeholder="sk-..." autocomplete="off" />
+                <button type="button" id="api-key-clear" class="inline-link-btn" hidden>清除密钥</button>
               </div>
-              <div class="field">
+              <input id="set-api-key" type="password" autocomplete="new-password" spellcheck="false" />
+              <p id="api-key-note" class="settings-note" role="status" hidden></p>
+            </div>
+            <div class="field" id="api-region-wrap" hidden>
+              <label for="set-api-region">区域</label>
+              <input id="set-api-region" type="text" spellcheck="false" autocomplete="off" />
+            </div>
+
+            <div class="field" id="api-model-wrap">
+              <div class="storage-card-head">
                 <label for="set-model">模型</label>
-                <input id="set-model" type="text" placeholder="deepseek-chat" />
+                <button id="btn-fetch-api-models" class="inline-link-btn" type="button" title="从接口 /models 拉取实时模型列表">↻ 拉取列表</button>
               </div>
+              <input id="set-model" type="text" list="api-model-datalist" placeholder="输入模型 ID" />
+              <datalist id="api-model-datalist"></datalist>
+              <select id="set-api-model-select" class="hidden"></select>
             </div>
           </div>
 
-          <div class="field-row-between">
-            <button id="btn-test-api" class="studio-pill-btn sm" type="button">⚡ 测试连通</button>
-            <span id="test-api-result" class="mono-num"></span>
+          <div id="automatic-options">
+          <div class="translation-direction">
+            <div class="field" id="api-source-wrap" hidden>
+              <label for="set-api-source">原文语言</label>
+              <select id="set-api-source">
+                <option value="auto">自动识别</option>
+                <option value="en">英语</option><option value="zh-CN">简体中文</option>
+                <option value="zh-TW">繁体中文</option><option value="ja">日语</option>
+                <option value="ko">韩语</option><option value="fr">法语</option>
+                <option value="de">德语</option><option value="es">西班牙语</option>
+                <option value="it">意大利语</option><option value="ru">俄语</option><option value="pt">葡萄牙语</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="set-target-lang">译为</label>
+              <input id="set-target-lang" list="language-options" type="text" value="简体中文" autocomplete="off" placeholder="选择语言或输入代码" />
+              <datalist id="language-options"></datalist>
+            </div>
           </div>
-
-          <hr class="drawer-sep" />
+          <div class="translation-test">
+            <div class="field-row-between">
+              <button id="btn-test-api" class="studio-pill-btn sm" type="button">测试翻译</button>
+              <button id="api-address-toggle" type="button" class="inline-link-btn" aria-controls="api-endpoint" hidden></button>
+            </div>
+            <div id="test-api-result" role="status"></div>
+            <p class="settings-note" id="translation-privacy"></p>
+          </div>
+          <div id="model-options">
 
           <div class="field-grid">
             <div class="field">
@@ -361,7 +621,7 @@
               </select>
             </div>
             <div class="field">
-              <label for="set-concurrency">并发数</label>
+              <label for="set-concurrency">并发数 <span class="field-hint">CLI 建议 1</span></label>
               <input id="set-concurrency" type="number" min="1" max="8" value="3" />
             </div>
           </div>
@@ -371,6 +631,7 @@
             <textarea id="set-custom-prompt" rows="3" placeholder="输入你的专属翻译规范与语气要求…"></textarea>
           </div>
 
+          </div>
           <details class="settings-advanced" id="settings-advanced">
             <summary>更多参数</summary>
             <div class="advanced-inner">
@@ -379,7 +640,7 @@
                   <label for="set-batch-chars">单批字数上限</label>
                   <input id="set-batch-chars" type="number" min="500" max="5000" step="100" value="2000" />
                 </div>
-                <div class="field">
+                <div class="field" id="temperature-wrap">
                   <label for="set-temp">温度 (Temp)</label>
                   <input id="set-temp" type="number" min="0.05" max="1.2" step="0.05" value="0.25" />
                 </div>
@@ -391,11 +652,24 @@
               </div>
             </div>
           </details>
+          </div>
+        </div>
+
+        <!-- 标签 3：插件管理 -->
+        <div id="settings-tab-plugins" class="settings-tab-pane hidden">
+          <div class="storage-card-head">
+            <strong id="plugin-count">插件库</strong>
+            <button id="btn-open-plugins-dir" class="inline-link-btn" type="button">打开插件目录</button>
+          </div>
+          <p class="settings-note">按需从 GitHub 下载。停用保留插件，卸载只移除插件文件。个人记录保留，重启不会自动装回。操作立即生效。</p>
+          <div id="plugin-action-status" role="status" hidden></div>
+          <div id="plugins-list" class="plugins-list"></div>
+          <p class="settings-note" id="plugin-privacy" title="GitHub · Hatari130/PandBooks">幕间仅从指定的 GitHub 仓库下载并校验插件，安装时不会发送书籍或登录信息。</p>
         </div>
       </div>
       <div class="drawer-footer">
-        <button class="studio-pill-btn" data-close-drawer type="button">取消</button>
-        <button id="btn-save-settings" class="hero-pill-btn" type="button">保存</button>
+        <button class="studio-pill-btn" data-close-drawer type="button">关闭</button>
+        <button id="btn-save-settings" class="hero-pill-btn" type="button">保存设置</button>
       </div>
     </aside>
 
@@ -408,7 +682,7 @@
       <div class="drawer-body">
         <div class="glossary-toolbar">
           <button id="btn-extract-glossary" class="studio-pill-btn sm accent-outline" type="button" title="扫描全书（含已译段落）自动提取并去重合并人名、片名与术语">
-            ✨ AI 提取本书术语
+            AI 提取本书术语
           </button>
           <div class="glossary-toolbar-right">
             <input id="glossary-file-input" type="file" accept=".txt,.md,text/plain" class="hidden" />
@@ -417,7 +691,7 @@
           </div>
         </div>
         <p class="helper-note">
-          翻译时每批会自动沉淀新出现的人名、片名与概念，后续批次实时沿用同一译名；也可随时手工修改、导入已有 <code>glossary.txt</code> 或点上方一键反提全书术语。格式：<code>原文 → 定译</code>。
+          通用模型可提取并沿用术语。Qwen-MT 会参考本段命中的术语，其他专用接口仅翻译正文。也可手工编辑或导入 <code>glossary.txt</code>，每行写一条 <code>原文 → 定译</code>。
         </p>
         <textarea id="glossary-textarea" class="glossary-editor" spellcheck="false" placeholder="mise en scène → 场面调度&#10;montage → 蒙太奇&#10;Andrei Tarkovsky → 安德烈·塔可夫斯基"></textarea>
       </div>
@@ -437,6 +711,132 @@
       <div id="qa-drawer-body" class="drawer-body"></div>
     </aside>
 
+    <!-- 悬浮抽屉 4：生词本插件 -->
+    <aside id="vocab-drawer" class="drawer drawer-wide hidden">
+    </aside>
+
+    <!-- Selection translation is part of the reader and works without plugins. -->
+    <aside id="quick-translation" class="hidden" role="region" aria-label="选段翻译">
+      <header>
+        <strong id="quick-service"></strong>
+        <button type="button" class="inline-link-btn" id="quick-copy" hidden>复制译文</button>
+        <button type="button" class="studio-icon-btn" id="quick-close" aria-label="关闭选段翻译">×</button>
+      </header>
+      <div id="quick-text" role="status"></div>
+      <button type="button" class="inline-link-btn" id="quick-settings" hidden>更改翻译设置 →</button>
+    </aside>
+    <div id="selection-popover" class="selection-popover hidden">
+      <button id="btn-sel-translate" class="sel-pop-btn" type="button">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M2 5h12M8 2v3m3 0c-.5 5-4.5 9-9 11m3-8c1 3 3 5 6 7m1 6 5-12 5 12m-8-4h6"/></svg>
+        <span>翻译</span>
+      </button>
+      <span id="sel-translate-sep" class="sel-pop-sep"></span>
+      <button id="btn-sel-ask-ai" class="sel-pop-btn" type="button">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9L12 3z"/></svg>
+        <span>问 AI</span>
+      </button>
+      <span id="sel-pop-sep" class="sel-pop-sep"></span>
+      <button id="btn-sel-add-vocab" class="sel-pop-btn" type="button">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <span>生词本</span>
+      </button>
+    </div>
+
+    <!-- 快速切换 Agent 与模型浮层 -->
+    <div id="model-switcher-popover" class="model-switcher-popover hidden">
+      <div class="msw-header">
+        <span class="msw-title">切换 AI 工具与模型</span>
+        <button id="btn-msw-rescan" class="inline-link-btn" type="button" title="重新扫描本机已安装的 Agent 与模型">↻ 扫描</button>
+      </div>
+      <div id="msw-agents" class="msw-agents"></div>
+      <div id="msw-search-wrap" class="msw-search-wrap hidden">
+        <input id="msw-search" type="text" placeholder="筛选模型…" />
+      </div>
+      <div id="msw-models" class="msw-models"></div>
+      <div class="msw-footer">
+        <button id="btn-msw-open-settings" class="inline-link-btn" type="button">翻译与 AI 设置…</button>
+      </div>
+    </div>
+
+    <section class="scan-status hidden" id="scan-status" role="status">
+      <span id="scan-progress-text">本机识别</span>
+      <button id="btn-stop-scan" type="button" class="studio-pill-btn sm hidden">暂停</button>
+    </section>
+    <section id="reader-style" class="reader-style hidden" aria-label="正文排版">
+      <div class="reader-panel-head">正文排版<button type="button" id="btn-style-close" aria-label="关闭排版">×</button></div>
+      <div class="reader-options" id="reader-fonts">
+        <button type="button" data-font="serif">宋体</button>
+        <button type="button" data-font="sans">黑体</button>
+        <button type="button" data-font="kai">楷体</button>
+      </div>
+      <label>字号<input type="range" id="read-size" min="14" max="34" step="1"/><output id="read-size-value"></output></label>
+      <label>行距<input type="range" id="read-leading" min="1.4" max="2.6" step="0.1"/><output id="read-leading-value"></output></label>
+      <label>版心<input type="range" id="read-measure" min="480" max="960" step="40"/><output id="read-measure-value"></output></label>
+      <div class="reader-appearance">
+        <label class="switch-row" for="reader-eink" title="书架和阅读页同步切换">
+          <input id="reader-eink" class="switch-input" type="checkbox" />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span>墨水屏模式</span>
+        </label>
+        <button id="btn-reader-reset" type="button">恢复默认排版</button>
+      </div>
+    </section>
+    <dialog id="reparse-dialog" aria-labelledby="reparse-title">
+      <form id="reparse-form">
+        <h2 id="reparse-title">重新识别这本 PDF</h2>
+        <p id="reparse-info"></p>
+        <fieldset>
+          <legend>文字来源</legend>
+          <label><input type="radio" name="method" value="auto"/>本机自动</label>
+          <p>优先保留文字层，中文扫描页用本机 OCR 补齐。</p>
+          <label><input type="radio" name="method" value="scan"/>中文扫描重排</label>
+          <p>忽略旧文字层，适合复制出来是乱码的中文书。</p>
+        </fieldset>
+        <fieldset>
+          <legend>每张 PDF 的版面</legend>
+          <div class="reparse-layout">
+            <label><input type="radio" name="layout" value="auto"/>自动</label>
+            <label><input type="radio" name="layout" value="single"/>单页</label>
+            <label><input type="radio" name="layout" value="spread"/>左右对开</label>
+          </div>
+        </fieldset>
+        <p>仅在本机处理。完成后记住这本书的选择，原文件不变。上次书稿保留一版。</p>
+        <div class="proof-actions">
+          <button type="button" id="reparse-cancel" class="ghost-tool-btn">取消</button>
+          <button type="submit" id="reparse-apply" class="hero-pill-btn sm">开始重识</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="source-dialog" class="source-dialog">
+      <header><strong id="source-title">对照原页</strong>
+        <div id="source-nav">
+          <button type="button" id="source-prev" aria-label="上一页">‹</button>
+          <input type="number" id="source-page" min="1" aria-label="PDF 页码"/>
+          <span id="source-total"></span>
+          <button type="button" id="source-next" aria-label="下一页">›</button>
+        </div>
+        <button type="button" id="source-close" aria-label="关闭原页">×</button>
+      </header>
+      <div class="proof-body">
+        <div id="source-view">
+          <div id="source-message" role="status"></div>
+          <div id="source-sheet">
+            <canvas id="source-canvas" title="点击放大或还原"></canvas>
+            <div id="source-highlights" aria-hidden="true"></div>
+          </div>
+        </div>
+        <div id="proof-edit" class="proof-edit">
+          <div class="proof-heading">原文校正</div>
+          <p id="proof-note"></p>
+          <textarea id="proof-text" aria-label="校正原文"></textarea>
+          <div class="proof-actions">
+            <button id="proof-revert" type="button" class="ghost-tool-btn">恢复识别原文</button>
+            <button id="proof-save" type="button" class="hero-pill-btn sm">保存校正</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
     <!-- 插图灯箱 -->
     <div id="img-lightbox" class="lightbox hidden">
       <img id="lightbox-img" src="" alt="" />
@@ -446,6 +846,6 @@
     <div id="toast" class="toast"></div>
   </div>
 
-  <script src="/app.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

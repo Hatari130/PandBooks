@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
 
+	"bookpress/internal/brand"
 	"bookpress/internal/storage"
 	"bookpress/internal/translator"
 	"github.com/jchv/go-webview2/pkg/edge"
@@ -38,6 +40,7 @@ const (
 	wmAppWakeup     = 0x8000 + 202
 	wmAppTrayUpdate = 0x8000 + 203
 	wmAppThemeSync  = 0x8000 + 204
+	wmAppCatalog    = 0x8000 + 205
 
 	wsOverlappedWindow = 0x00CF0000
 	wsClipChildren     = 0x02000000
@@ -63,7 +66,6 @@ const (
 
 	imageIcon      = 1
 	lrLoadFromFile = 0x00000010
-	lrDefaultSize  = 0x00000040
 
 	mfString       = 0x00000000
 	mfGrayed       = 0x00000001
@@ -87,6 +89,7 @@ var (
 	dwmapi   = windows.NewLazySystemDLL("dwmapi.dll")
 	uxtheme  = windows.NewLazySystemDLL("uxtheme.dll")
 
+	procMoveMemory                = kernel32.NewProc("RtlMoveMemory")
 	procRegisterClassExW          = user32.NewProc("RegisterClassExW")
 	procCreateWindowExW           = user32.NewProc("CreateWindowExW")
 	procDefWindowProcW            = user32.NewProc("DefWindowProcW")
@@ -180,17 +183,23 @@ type notifyIconData struct {
 }
 
 type DesktopApp struct {
-	baseURL    string
-	appDataDir string
-	store      *storage.Store
-	engine     *translator.Engine
-	hwnd       uintptr
-	chromium   *edge.Chromium
-	idleIcon   uintptr
-	workIcon   uintptr
-	dpiScale   float64
-	isWorking  bool
-	trayTip    string
+	startupCheck chan error
+	catalog      *catalogWindow  // UI thread only
+	catalogJob   *catalogRequest // guarded by notifyMu
+	closing      bool
+	notifyMu     sync.Mutex
+	baseURL      string
+	appDataDir   string
+	store        *storage.Store
+	engine       *translator.Engine
+	hwnd         uintptr
+	chromium     *edge.Chromium
+	idleIcon     uintptr
+	smallIcon    uintptr
+	workIcon     uintptr
+	dpiScale     float64
+	isWorking    bool
+	trayTip      string
 }
 
 var activeApp *DesktopApp
@@ -209,27 +218,39 @@ func NewDesktopApp(store *storage.Store, engine *translator.Engine, appDataDir s
 		engine:     engine,
 		appDataDir: appDataDir,
 		dpiScale:   1.0,
-		trayTip:    "PandBooks",
+		trayTip:    brand.Name,
 	}
 }
 
 func (a *DesktopApp) NotifyThemeAsync(isDark bool) {
-	if a.hwnd == 0 {
+	a.notifyMu.Lock()
+	hwnd := a.hwnd
+	a.notifyMu.Unlock()
+	if hwnd == 0 {
 		return
 	}
 	var flag uintptr
 	if isDark {
 		flag = 1
 	}
-	_, _, _ = procPostMessageW.Call(a.hwnd, wmAppThemeSync, flag, 0)
+	_, _, _ = procPostMessageW.Call(hwnd, wmAppThemeSync, flag, 0)
 }
 
 func (a *DesktopApp) NotifyTrayAsync(working bool, tip string) {
+	a.notifyMu.Lock()
 	a.isWorking = working
 	a.trayTip = tip
-	if a.hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(a.hwnd, wmAppTrayUpdate, 0, 0)
+	hwnd := a.hwnd
+	a.notifyMu.Unlock()
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(hwnd, wmAppTrayUpdate, 0, 0)
 	}
+}
+
+func (a *DesktopApp) trayStatus() (bool, string) {
+	a.notifyMu.Lock()
+	defer a.notifyMu.Unlock()
+	return a.isWorking, a.trayTip
 }
 
 func (a *DesktopApp) Run(baseURL string, idleICO, workingICO []byte) {
@@ -243,24 +264,25 @@ func (a *DesktopApp) Run(baseURL string, idleICO, workingICO []byte) {
 
 	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disk-cache-size=20971520 --disable-component-update")
 
-	a.idleIcon = loadIconFromBytes(idleICO)
-	a.workIcon = loadIconFromBytes(workingICO)
-
 	sysDpi, _, _ := procGetDpiForSystem.Call()
 	if sysDpi == 0 {
 		sysDpi = 96
 	}
 	a.dpiScale = float64(sysDpi) / 96.0
 
+	// Load the compact artwork for the title bar and notification area
+	// directly, rather than shrinking the large taskbar image a second time.
+	small := (16*sysDpi + 48) / 96
+	a.idleIcon = loadIconFromBytes(idleICO, (32*sysDpi+48)/96)
+	a.smallIcon = loadIconFromBytes(idleICO, small)
+	a.workIcon = loadIconFromBytes(workingICO, small)
+
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className, _ := syscall.UTF16PtrFromString(WindowClassName)
-	title, _ := syscall.UTF16PtrFromString("PandBooks")
+	title, _ := syscall.UTF16PtrFromString(brand.Name)
 
 	isDark := a.store.GetSettings().Theme == "dark"
-	bgColor := uintptr(0x00E8EBEC) // BGR for #ECEBE8 warm stone
-	if isDark {
-		bgColor = uintptr(0x000F0D0D) // BGR for #0D0D0F obsidian studio
-	}
+	bgColor := uintptr(windowSurfaceColor(isDark))
 	bgBrush, _, _ := procCreateSolidBrush.Call(bgColor)
 	hCursor, _, _ := procLoadCursorW.Call(0, 32512) // IDC_ARROW
 
@@ -269,7 +291,7 @@ func (a *DesktopApp) Run(baseURL string, idleICO, workingICO []byte) {
 		WndProc:    syscall.NewCallback(wndProc),
 		Instance:   hInst,
 		Icon:       a.idleIcon,
-		IconSm:     a.idleIcon,
+		IconSm:     a.smallIcon,
 		Cursor:     hCursor,
 		Background: bgBrush,
 		ClassName:  className,
@@ -297,15 +319,21 @@ func (a *DesktopApp) Run(baseURL string, idleICO, workingICO []byte) {
 	if hwnd == 0 {
 		return
 	}
+	a.notifyMu.Lock()
 	a.hwnd = hwnd
+	a.notifyMu.Unlock()
 
 	applyWindowTheme(hwnd, isDark)
-	a.addTrayIcon()
+	if a.startupCheck == nil {
+		a.addTrayIcon()
+	}
 
 	// Must show parent HWND BEFORE embedding WebView2 so WebView2 controller initializes visible with valid client rect
-	_, _, _ = procShowWindow.Call(hwnd, swShow)
+	if a.startupCheck == nil {
+		_, _, _ = procShowWindow.Call(hwnd, swShow)
+		_, _, _ = procSetForegroundWindow.Call(hwnd)
+	}
 	_, _, _ = procUpdateWindow.Call(hwnd)
-	_, _, _ = procSetForegroundWindow.Call(hwnd)
 
 	a.initWebView()
 	if a.chromium != nil {
@@ -331,6 +359,9 @@ func (a *DesktopApp) initWebView() {
 	ch.DataPath = a.appDataDir
 	ch.MessageCallback = func(msg string) {
 		log.Printf("[WebView2 JS] %s", msg)
+		if a.startupCheck != nil {
+			a.checkMessage(msg)
+		}
 	}
 	ch.NavigationCompletedCallback = func(_ *edge.ICoreWebView2, _ *edge.ICoreWebView2NavigationCompletedEventArgs) {
 		_ = ch.Show()
@@ -343,6 +374,9 @@ func (a *DesktopApp) initWebView() {
 	}
 	if !ch.Embed(a.hwnd) {
 		log.Println("Failed to embed WebView2")
+		if a.startupCheck != nil {
+			a.finishCheck(fmt.Errorf("WebView2 initialization failed"))
+		}
 		return
 	}
 	if settings, err := ch.GetSettings(); err == nil && settings != nil {
@@ -384,8 +418,8 @@ func (a *DesktopApp) addTrayIcon() {
 	nid.ID = 1
 	nid.Flags = nifMessage | nifIcon | nifTip
 	nid.CallbackMessage = wmTrayCallback
-	nid.Icon = a.idleIcon
-	copyUTF16(nid.Tip[:], "PandBooks")
+	nid.Icon = a.smallIcon
+	copyUTF16(nid.Tip[:], brand.Name)
 	_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 }
 
@@ -395,12 +429,12 @@ func (a *DesktopApp) syncTrayIcon() {
 	nid.Hwnd = a.hwnd
 	nid.ID = 1
 	nid.Flags = nifIcon | nifTip
-	if a.isWorking && a.workIcon != 0 {
+	working, tip := a.trayStatus()
+	if working && a.workIcon != 0 {
 		nid.Icon = a.workIcon
 	} else {
-		nid.Icon = a.idleIcon
+		nid.Icon = a.smallIcon
 	}
-	tip := a.trayTip
 	runes := []rune(tip)
 	if len(runes) > 60 {
 		tip = string(runes[:57]) + "..."
@@ -416,7 +450,7 @@ func (a *DesktopApp) showTrayMenu() {
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	appendMenuItem(hMenu, mfString, menuShowWindow, "打开 PandBooks")
+	appendMenuItem(hMenu, mfString, menuShowWindow, "打开"+brand.Name)
 	if a.engine.IsRunning() {
 		appendMenuItem(hMenu, mfString, menuPauseJob, "暂停后台翻译")
 	} else {
@@ -457,11 +491,10 @@ func (a *DesktopApp) cleanup() {
 	nid.Hwnd = a.hwnd
 	nid.ID = 1
 	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
-	if a.idleIcon != 0 {
-		_, _, _ = procDestroyIcon.Call(a.idleIcon)
-	}
-	if a.workIcon != 0 {
-		_, _, _ = procDestroyIcon.Call(a.workIcon)
+	for _, icon := range []uintptr{a.idleIcon, a.smallIcon, a.workIcon} {
+		if icon != 0 {
+			_, _, _ = procDestroyIcon.Call(icon)
+		}
 	}
 }
 
@@ -485,9 +518,11 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmGetMinMaxInfo:
 		if a != nil && lParam != 0 {
-			mmi := (*minMaxInfo)(unsafe.Pointer(lParam))
-			mmi.MinTrackSize.X = int32(float64(minWidth) * a.dpiScale)
-			mmi.MinTrackSize.Y = int32(float64(minHeight) * a.dpiScale)
+			// LPARAM is an integer for other messages. Keep the native address
+			// out of Go's pointer graph and copy just the two requested fields.
+			size := point{int32(float64(minWidth) * a.dpiScale), int32(float64(minHeight) * a.dpiScale)}
+			_, _, _ = procMoveMemory.Call(lParam+unsafe.Offsetof(minMaxInfo{}.MinTrackSize),
+				uintptr(unsafe.Pointer(&size)), unsafe.Sizeof(size))
 		}
 		return 0
 	case wmAppWakeup:
@@ -500,8 +535,16 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			a.syncTrayIcon()
 		}
 		return 0
+	case wmAppCatalog:
+		if a != nil {
+			a.handleCatalog()
+		}
+		return 0
 	case wmAppThemeSync:
 		applyWindowTheme(hwnd, wParam != 0)
+		if a != nil && a.catalog != nil {
+			applyWindowTheme(a.catalog.hwnd, wParam != 0)
+		}
 		return 0
 	case wmTrayCallback:
 		if a != nil {
@@ -524,9 +567,17 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			a.hideToTray()
 			return 0
 		}
+		if a != nil && a.catalog != nil {
+			_, _, _ = procDestroyWindow.Call(a.catalog.hwnd)
+		}
 		_, _, _ = procDestroyWindow.Call(hwnd)
 		return 0
 	case wmDestroy:
+		if a != nil {
+			a.notifyMu.Lock()
+			a.closing = true
+			a.notifyMu.Unlock()
+		}
 		_, _, _ = procPostQuitMessage.Call(0)
 		return 0
 	}
@@ -534,12 +585,19 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	return ret
 }
 
+// Match the WebView background and caption during startup and theme changes.
+func windowSurfaceColor(isDark bool) uint32 {
+	if isDark {
+		return 0x00101010
+	}
+	return 0x00EDEDED
+}
+
 func applyWindowTheme(hwnd uintptr, isDark bool) {
 	var darkFlag int32
-	captionColor := uint32(0x00E8EBEC) // BGR for #ECEBE8
+	captionColor := windowSurfaceColor(isDark)
 	if isDark {
 		darkFlag = 1
-		captionColor = uint32(0x000F0D0D) // BGR for #0D0D0F
 	}
 	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&darkFlag)), unsafe.Sizeof(darkFlag))
 	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, dwmwaCaptionColor, uintptr(unsafe.Pointer(&captionColor)), unsafe.Sizeof(captionColor))
@@ -569,7 +627,7 @@ func appendMenuItem(hMenu uintptr, flags uint32, id uintptr, text string) {
 	_, _, _ = procAppendMenuW.Call(hMenu, uintptr(flags), id, uintptr(unsafe.Pointer(p)))
 }
 
-func loadIconFromBytes(data []byte) uintptr {
+func loadIconFromBytes(data []byte, size uintptr) uintptr {
 	tmp, err := os.CreateTemp("", "pandbooks_ico_*.ico")
 	if err != nil {
 		return 0
@@ -580,7 +638,7 @@ func loadIconFromBytes(data []byte) uintptr {
 	defer os.Remove(path)
 
 	p, _ := syscall.UTF16PtrFromString(path)
-	h, _, _ := procLoadImageW.Call(0, uintptr(unsafe.Pointer(p)), imageIcon, 0, 0, lrLoadFromFile|lrDefaultSize)
+	h, _, _ := procLoadImageW.Call(0, uintptr(unsafe.Pointer(p)), imageIcon, size, size, lrLoadFromFile)
 	return h
 }
 

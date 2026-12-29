@@ -2,12 +2,12 @@ package server
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -20,26 +20,63 @@ import (
 	"syscall"
 	"time"
 
+	"bookpress/internal/atomicfile"
+	"bookpress/internal/brand"
+	"bookpress/internal/catalog"
 	"bookpress/internal/exporter"
-	"bookpress/internal/ocr"
 	"bookpress/internal/parser"
+	"bookpress/internal/plugins"
 	"bookpress/internal/storage"
 	"bookpress/internal/translator"
 )
 
 type ThemeChangeFunc func(isDark bool)
 
-type Server struct {
-	store     *storage.Store
-	engine    *translator.Engine
-	httpSrv   *http.Server
-	baseURL   string
-	onTheme   ThemeChangeFunc
-	ocrMu     sync.Mutex
-	ocrCancel map[string]context.CancelFunc
+type Option func(*Server)
+
+// WithCatalogWindow is installed only by the native shell, before serving.
+func WithCatalogWindow(open func(string) error, read catalog.ReadFunc, resolve catalog.ResolveFunc) Option {
+	return func(s *Server) { s.openCatalog, s.readCatalog, s.resolveCatalog = open, read, resolve }
 }
 
-func Start(store *storage.Store, engine *translator.Engine, webFS fs.FS, onTheme ThemeChangeFunc) (*Server, error) {
+// WithCatalogClose lets a plugin transition release the native controller
+// on its UI thread without deleting the user's separate browser profile.
+func WithCatalogClose(closeWindow func() error) Option {
+	return func(s *Server) { s.closeCatalog = closeWindow }
+}
+
+func WithCatalogAccounts(accounts func() []string) Option {
+	return func(s *Server) { s.catalogAccounts = accounts }
+}
+
+func WithCatalogImport(download catalog.DownloadFunc) Option {
+	return func(s *Server) { s.downloadCatalog = download }
+}
+
+type Server struct {
+	store           *storage.Store
+	engine          *translator.Engine
+	plugins         *plugins.Manager
+	pluginUse       sync.RWMutex
+	catalogUse      sync.RWMutex
+	closeCatalog    func() error
+	httpSrv         *http.Server
+	stopRequests    context.CancelFunc
+	baseURL         string
+	onTheme         ThemeChangeFunc
+	openCatalog     func(string) error
+	readCatalog     catalog.ReadFunc
+	resolveCatalog  catalog.ResolveFunc
+	catalogAccounts func() []string
+	downloadCatalog catalog.DownloadFunc
+	catalogImport   sync.Mutex
+	ocrMu           sync.Mutex
+	ocrJobs         map[string]*ocrJob
+	operations      sync.RWMutex
+	bookOps         sync.Mutex
+}
+
+func Start(store *storage.Store, engine *translator.Engine, webFS fs.FS, onTheme ThemeChangeFunc, options ...Option) (*Server, error) {
 	_ = mime.AddExtensionType(".mjs", "application/javascript; charset=utf-8")
 	_ = mime.AddExtensionType(".js", "application/javascript; charset=utf-8")
 	_ = mime.AddExtensionType(".css", "text/css; charset=utf-8")
@@ -52,23 +89,34 @@ func Start(store *storage.Store, engine *translator.Engine, webFS fs.FS, onTheme
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	s := &Server{
-		store:     store,
-		engine:    engine,
-		baseURL:   "http://127.0.0.1:" + strconv.Itoa(port),
-		onTheme:   onTheme,
-		ocrCancel: make(map[string]context.CancelFunc),
+		store:   store,
+		engine:  engine,
+		plugins: plugins.NewManager(store),
+		baseURL: "http://127.0.0.1:" + strconv.Itoa(port),
+		onTheme: onTheme,
+		ocrJobs: make(map[string]*ocrJob),
 	}
-	s.upgradeLegacyEPUBs()
+	for _, opt := range options {
+		opt(s)
+	}
+	s.prepareLibrary()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/bootstrap", s.handleBootstrap)
+	mux.HandleFunc("/api/agents/scan", s.handleAgentsScan)
 	mux.HandleFunc("/api/settings", s.handleSettings)
 	mux.HandleFunc("/api/settings/test", s.handleTestLLM)
+	mux.HandleFunc("/api/settings/models", s.handleFetchAPIModels)
 	mux.HandleFunc("/api/books/upload", s.handleUploadBook)
 	mux.HandleFunc("/api/books/source", s.handleBookSource)
 	mux.HandleFunc("/api/books/finalize-parse", s.handleFinalizeParse)
 	mux.HandleFunc("/api/books/reparse", s.handleReparseBook)
 	mux.HandleFunc("/api/books/start-ocr", s.handleStartOCR)
+	mux.HandleFunc("/api/ocr/languages", s.handleOCRLanguages)
+	mux.HandleFunc("/api/ocr/page", s.handleLocalPage)
+	mux.HandleFunc("/api/reader/record", s.handleReading)
+	mux.HandleFunc("/api/reader/search", s.handleReaderSearch)
+	mux.HandleFunc("/api/reader/correct", s.handleCorrectSource)
 	mux.HandleFunc("/api/books/detail", s.handleBookDetail)
 	mux.HandleFunc("/api/books/update-meta", s.handleUpdateBookMeta)
 	mux.HandleFunc("/api/books/delete", s.handleDeleteBook)
@@ -79,6 +127,7 @@ func Start(store *storage.Store, engine *translator.Engine, webFS fs.FS, onTheme
 	mux.HandleFunc("/api/blocks/retranslate", s.handleRetranslateBlock)
 	mux.HandleFunc("/api/glossary/save", s.handleSaveGlossary)
 	mux.HandleFunc("/api/glossary/extract", s.handleExtractGlossary)
+	mux.HandleFunc("/api/translate/selection", s.handleTranslateSelection)
 	mux.HandleFunc("/api/translate/start", s.handleStartTranslate)
 	mux.HandleFunc("/api/translate/stop", s.handleStopTranslate)
 	mux.HandleFunc("/api/translate/status", s.handleTranslateStatus)
@@ -86,10 +135,27 @@ func Start(store *storage.Store, engine *translator.Engine, webFS fs.FS, onTheme
 	mux.HandleFunc("/api/export", s.handleExport)
 	mux.HandleFunc("/api/open-exports", s.handleOpenExportsDir)
 	mux.HandleFunc("/api/open-url", s.handleOpenURL)
+	mux.HandleFunc("/api/zlibrary/search", s.catalogHandler(zHTTPClient(nil)))
+	mux.HandleFunc("/api/zlibrary/import", s.handleCatalogImport)
 	mux.HandleFunc("/api/storage/info", s.handleStorageInfo)
+	mux.HandleFunc("/api/storage/cache", s.handleCachePlan)
 	mux.HandleFunc("/api/storage/open-dir", s.handleOpenDataDir)
 	mux.HandleFunc("/api/storage/pick-dir", s.handlePickDir)
 	mux.HandleFunc("/api/storage/migrate", s.handleMigrateDataDir)
+	mux.HandleFunc("/api/plugins", s.handlePluginsList)
+	mux.HandleFunc("/api/plugins/toggle", s.handlePluginChange)
+	mux.HandleFunc("/api/plugins/install", s.handlePluginChange)
+	mux.HandleFunc("/api/plugins/uninstall", s.handlePluginChange)
+	mux.HandleFunc("/api/plugins/runtime/", s.handlePluginModule)
+	mux.HandleFunc("/api/plugins/open-dir", s.handleOpenPluginsDir)
+	mux.HandleFunc("/api/plugins/ai-assistant/history", s.handleAssistantHistory)
+	mux.HandleFunc("/api/plugins/ai-assistant/clear", s.handleAssistantClear)
+	mux.HandleFunc("/api/plugins/ai-assistant/ask", s.handleAssistantAsk)
+	mux.HandleFunc("/api/plugins/vocab/list", s.handleVocabList)
+	mux.HandleFunc("/api/plugins/vocab/add", s.handleVocabAdd)
+	mux.HandleFunc("/api/plugins/vocab/master", s.handleVocabMaster)
+	mux.HandleFunc("/api/plugins/vocab/delete", s.handleVocabDelete)
+	mux.HandleFunc("/api/plugins/vocab/export", s.handleVocabExport)
 
 	subFS, err := fs.Sub(webFS, "web")
 	if err != nil {
@@ -98,7 +164,13 @@ func Start(store *storage.Store, engine *translator.Engine, webFS fs.FS, onTheme
 	fileSrv := http.FileServer(http.FS(subFS))
 	mux.Handle("/", fileSrv)
 
-	s.httpSrv = &http.Server{Handler: mux}
+	requests, stopRequests := context.WithCancel(context.Background())
+	s.stopRequests = stopRequests
+	s.httpSrv = &http.Server{
+		Handler:           http.NewCrossOriginProtection().Handler(s.guardStorage(mux)),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return requests },
+	}
 	go func() {
 		_ = s.httpSrv.Serve(ln)
 	}()
@@ -108,91 +180,37 @@ func Start(store *storage.Store, engine *translator.Engine, webFS fs.FS, onTheme
 func (s *Server) BaseURL() string { return s.baseURL }
 
 func (s *Server) Close() {
-	s.engine.Stop()
+	// Let active companion and connection-test handlers reap their CLI job
+	// and temporary files before the desktop process exits.
+	if s.stopRequests != nil {
+		s.stopRequests()
+	}
+	if s.httpSrv != nil {
+		drain, done := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := s.httpSrv.Shutdown(drain); err != nil {
+			_ = s.httpSrv.Close()
+		}
+		done()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var jobs []*ocrJob
 	s.ocrMu.Lock()
-	for _, cancel := range s.ocrCancel {
-		cancel()
+	for _, job := range s.ocrJobs {
+		job.cancel()
+		jobs = append(jobs, job)
 	}
 	s.ocrMu.Unlock()
-	if s.httpSrv != nil {
-		_ = s.httpSrv.Close()
+	if err := s.engine.StopBook(ctx, ""); err != nil {
+		log.Printf("等待翻译任务结束: %v", err)
 	}
-}
-
-// collectExistingTranslations snapshots already-translated blocks keyed by
-// trimmed original text so re-parsing a book's TOC never loses user translations.
-func (s *Server) collectExistingTranslations(b *storage.BookProject) map[string]storage.Block {
-	saved := make(map[string]storage.Block)
-	for _, cs := range b.Chapters {
-		ch, err := s.store.GetChapter(b.ID, cs.Number)
-		if err != nil {
-			continue
+	for _, job := range jobs {
+		select {
+		case <-job.done:
+		case <-ctx.Done():
+			log.Printf("等待 OCR 任务结束: %v", ctx.Err())
+			return
 		}
-		for _, blk := range ch.Blocks {
-			key := strings.TrimSpace(blk.Orig)
-			if key != "" && strings.TrimSpace(blk.Zh) != "" {
-				saved[key] = blk
-			}
-		}
-	}
-	return saved
-}
-
-func applyPreservedTranslations(chapters []storage.Chapter, saved map[string]storage.Block) {
-	if len(saved) == 0 {
-		return
-	}
-	for ci := range chapters {
-		for bi := range chapters[ci].Blocks {
-			blk := &chapters[ci].Blocks[bi]
-			if prev, ok := saved[strings.TrimSpace(blk.Orig)]; ok {
-				blk.Zh = prev.Zh
-				if prev.Status == "edited" || prev.Status == "done" {
-					blk.Status = prev.Status
-				} else {
-					blk.Status = "done"
-				}
-			}
-		}
-	}
-}
-
-// upgradeLegacyEPUBs automatically re-parses EPUB projects created by older
-// parser versions (preserving any existing translated paragraphs) so stale
-// empty cover/front-matter chapters disappear immediately on launch.
-func (s *Server) upgradeLegacyEPUBs() {
-	books, err := s.store.ListBooks()
-	if err != nil {
-		return
-	}
-	for i := range books {
-		b := &books[i]
-		if b.SourceFormat != "epub" || b.ParserVersion >= storage.CurrentEPUBParserVersion {
-			continue
-		}
-		bookDir := s.store.BookDir(b.ID)
-		srcPath := filepath.Join(bookDir, "source.epub")
-		if _, err := os.Stat(srcPath); err != nil {
-			continue
-		}
-		saved := s.collectExistingTranslations(b)
-		meta, chapters, err := parser.ParseEPUBFile(srcPath, bookDir)
-		if err != nil || len(chapters) == 0 {
-			continue
-		}
-		applyPreservedTranslations(chapters, saved)
-		if meta.Title != "" && b.TitleOrig == "" {
-			b.TitleOrig = meta.Title
-		}
-		if meta.Author != "" && b.Author == "" {
-			b.Author = meta.Author
-		}
-		if meta.Language != "" {
-			b.SourceLang = meta.Language
-		}
-		b.HasCover = b.HasCover || meta.HasCover
-		b.ParserVersion = storage.CurrentEPUBParserVersion
-		_ = s.store.SaveAllChapters(b, chapters)
 	}
 }
 
@@ -204,6 +222,12 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, err error) {
+	if errors.Is(err, storage.ErrConflict) {
+		code = http.StatusConflict
+	}
+	if code == http.StatusInternalServerError && errors.Is(err, os.ErrNotExist) {
+		code = http.StatusNotFound
+	}
 	msg := "未知错误"
 	if err != nil {
 		msg = err.Error()
@@ -211,37 +235,40 @@ func writeErr(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, map[string]any{"error": true, "message": msg})
 }
 
-func (s *Server) handleBootstrap(w http.ResponseWriter, _ *http.Request) {
-	books, _ := s.store.ListBooks()
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	books, warnings, err := s.store.Library()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	var info *storage.StorageInfo
+	if r.URL.Query().Get("light") != "1" {
+		current := s.store.GetStorageInfo()
+		info = &current
+	}
 	clis := translator.DetectInstalledCLIs()
 	st := s.store.GetSettings()
-	// If default CLI isn't installed locally, gracefully point to the first installed CLI
-	if st.EngineMode == "cli" && st.CLIProvider != "custom" {
-		foundSelected := false
-		for _, c := range clis {
-			if c.Key == st.CLIProvider && c.Installed {
-				foundSelected = true
-				break
-			}
-		}
-		if !foundSelected {
-			st.CLIProvider = translator.PickBestDefaultCLI()
-		}
+	reading, readWarnings := s.store.ReadingHistory(books)
+	out := map[string]any{
+		"reading":         reading,
+		"readingWarnings": readWarnings,
+		"settings":        st.ForUI(),
+		"presets":         storage.DefaultPresets(),
+		"clis":            clis,
+		"connection":      connectionInfo(st),
+		"libraryWarnings": warnings,
+		"books":           books,
+		"jobStatus":       s.engine.GetStatus(),
+		"exportsDir":      s.store.ExportsDir(),
+		"storage":         info,
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"settings":   st,
-		"presets":    storage.DefaultPresets(),
-		"clis":       clis,
-		"books":      books,
-		"jobStatus":  s.engine.GetStatus(),
-		"exportsDir": s.store.ExportsDir(),
-		"storage":    s.store.GetStorageInfo(),
-	})
+	s.addPluginState(out)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, s.store.GetSettings())
+		writeJSON(w, http.StatusOK, s.store.GetSettings().ForUI())
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -253,7 +280,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := s.store.SaveSettings(st); err != nil {
+	// The plugin switch is persisted by its own endpoint. A settings drawer
+	// opened earlier must not restore a stale copy of the plugin list.
+	if err := s.store.UpdateSettings(func(cur *storage.AppSettings) {
+		st.DisabledPlugins = cur.DisabledPlugins
+		*cur = st
+	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -261,7 +293,48 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if s.onTheme != nil {
 		s.onTheme(saved.Theme == "dark")
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": saved})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": saved.ForUI(), "connection": connectionInfo(saved)})
+}
+
+func (s *Server) handleAgentsScan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	scan := translator.ScanLocalModels
+	if r.URL.Query().Get("programs") == "1" {
+		scan = translator.DetectInstalledCLIs
+	}
+	clis := scan()
+	writeJSON(w, http.StatusOK, map[string]any{"clis": clis, "connection": connectionInfo(s.store.GetSettings())})
+}
+
+func (s *Server) handleFetchAPIModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req storage.AppSettings
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("接口设置格式不正确"))
+		return
+	}
+	if err := req.ResolveAPIKey(s.store.GetSettings()); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if p, _ := storage.Provider(req.Provider); p.TranslationOnly || req.Provider == "claude" || req.Provider == "azure-openai" {
+		writeErr(w, http.StatusBadRequest, errors.New("此服务不支持通用模型列表"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	models, err := translator.FetchAPIModels(ctx, req.BaseURL, req.APIKey)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
 func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
@@ -274,6 +347,12 @@ func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if st.EngineMode == "api" {
+		if err := st.ResolveAPIKey(s.store.GetSettings()); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	reply, ms, err := translator.TestLLMConnection(ctx, st)
@@ -285,6 +364,7 @@ func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 		"ok":        true,
 		"reply":     reply,
 		"latencyMs": ms,
+		"channel":   plugins.ChatChannel(st),
 	})
 }
 
@@ -294,7 +374,7 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Stream multipart up to 300 MB
-	r.Body = http.MaxBytesReader(w, r.Body, 300*1024*1024)
+	r.Body = http.MaxBytesReader(w, r.Body, catalog.MaxSourceBytes)
 	mr, err := r.MultipartReader()
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("读取上传表单失败: %w", err))
@@ -303,10 +383,16 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 
 	bookID := storage.NewID("bk")
 	bookDir := s.store.BookDir(bookID)
-	if err := os.MkdirAll(bookDir, 0o755); err != nil {
+	if err := os.Mkdir(bookDir, 0o755); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.RemoveAll(bookDir)
+		}
+	}()
 
 	extractMode := "pdf_local"
 	spreadSplit := false
@@ -319,7 +405,6 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if err != nil {
-			_ = os.RemoveAll(bookDir)
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -328,17 +413,22 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(io.LimitReader(part, 64))
 			if strings.TrimSpace(string(b)) == "paddle_ocr" {
 				extractMode = "paddle_ocr"
+			} else if strings.TrimSpace(string(b)) == "scan_local" {
+				extractMode = "scan_local"
 			}
 		case "spreadSplit":
 			b, _ := io.ReadAll(io.LimitReader(part, 32))
 			v := strings.TrimSpace(string(b))
 			spreadSplit = (v == "true" || v == "1")
 		case "file":
+			if savedPath != "" {
+				writeErr(w, http.StatusBadRequest, errors.New("每次只能上传一本书"))
+				return
+			}
 			origFilename = filepath.Base(part.FileName())
 			ext := strings.ToLower(filepath.Ext(origFilename))
 			if ext != ".pdf" && ext != ".epub" {
 				_ = part.Close()
-				_ = os.RemoveAll(bookDir)
 				writeErr(w, http.StatusBadRequest, errors.New("仅支持上传 .pdf 或 .epub 格式电子书"))
 				return
 			}
@@ -346,15 +436,13 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 			f, err := os.Create(savedPath)
 			if err != nil {
 				_ = part.Close()
-				_ = os.RemoveAll(bookDir)
 				writeErr(w, http.StatusInternalServerError, err)
 				return
 			}
 			_, copyErr := io.Copy(f, part)
-			_ = f.Close()
+			copyErr = errors.Join(copyErr, f.Close())
 			_ = part.Close()
 			if copyErr != nil {
-				_ = os.RemoveAll(bookDir)
 				writeErr(w, http.StatusInternalServerError, copyErr)
 				return
 			}
@@ -364,7 +452,6 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if savedPath == "" {
-		_ = os.RemoveAll(bookDir)
 		writeErr(w, http.StatusBadRequest, errors.New("未收到书籍文件"))
 		return
 	}
@@ -389,129 +476,64 @@ func (s *Server) handleUploadBook(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:      now,
 	}
 
-	if ext == ".epub" {
+	book.ExtractMode = extractMode
+	published = s.publishBookSource(w, r, book, savedPath)
+}
+
+// The same publication boundary is used by local uploads and one-book
+// imports. The caller owns the unpublished directory until this returns true.
+func (s *Server) publishBookSource(w http.ResponseWriter, r *http.Request, book *storage.BookProject, savedPath string) bool {
+	if r.Context().Err() != nil {
+		return false
+	}
+	var saveErr error
+	switch {
+	case book.SourceFormat == "epub":
 		book.ExtractMode = "epub"
 		book.ParserVersion = storage.CurrentEPUBParserVersion
-		meta, chapters, err := parser.ParseEPUBFile(savedPath, bookDir)
-		if err != nil {
-			_ = os.RemoveAll(bookDir)
+		meta, chapters, err := parser.ParseEPUBFile(savedPath, filepath.Dir(savedPath))
+		if err != nil || len(chapters) == 0 {
+			if book.ZLibraryID != "" {
+				err = catalog.ErrInvalidFile
+			} else if err == nil {
+				err = errors.New("EPUB 中没有可读取的章节")
+			}
 			writeErr(w, http.StatusBadRequest, err)
-			return
+			return false
 		}
 		if meta.Title != "" {
 			book.TitleOrig = meta.Title
 		}
-		book.Author = meta.Author
-		book.SourceLang = meta.Language
-		book.HasCover = meta.HasCover
-		if err := s.store.SaveBook(book); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
+		if meta.Author != "" {
+			book.Author = meta.Author
 		}
-		if err := s.store.SaveAllChapters(book, chapters); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
+		book.SourceLang, book.HasCover = meta.Language, meta.HasCover
+		if r.Context().Err() != nil {
+			return false
 		}
-		fresh, _ := s.store.GetBook(bookID)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"book":               fresh,
-			"needsLocalPdfParse": false,
-		})
-		return
-	}
-
-	// PDF path
-	if extractMode == "paddle_ocr" {
-		book.ExtractMode = "paddle_ocr"
+		saveErr = s.store.SaveAllChapters(book, chapters)
+	case book.ExtractMode == "paddle_ocr":
 		book.ParseStatus = "ocr_running"
 		book.ParseMessage = "正在初始化 PaddleOCR-VL 云端版面识别…"
-		if err := s.store.SaveBook(book); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		s.launchOCRBackground(bookID, savedPath)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"book":               book,
-			"needsLocalPdfParse": false,
-		})
-		return
+		saveErr = s.store.SaveBook(book)
+	default:
+		book.ForceScan = book.ExtractMode == "scan_local"
+		book.ParseStatus = "parsing_local"
+		book.ParseMessage = "正在提取本地 PDF 文本层与目录…"
+		saveErr = s.store.SaveBook(book)
 	}
-
-	// Default: instant offline PDF text-layer extraction in WebView2 via bundled PDF.js
-	book.ExtractMode = "pdf_local"
-	book.ParseStatus = "parsing_local"
-	book.ParseMessage = "正在提取本地 PDF 文本层与目录…"
-	if err := s.store.SaveBook(book); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
+	if saveErr != nil {
+		writeErr(w, http.StatusInternalServerError, saveErr)
+		return false
+	}
+	if book.ExtractMode == "paddle_ocr" {
+		s.launchOCRBackground(book, savedPath)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"book":               book,
-		"needsLocalPdfParse": true,
+		"needsLocalPdfParse": book.ParseStatus == "parsing_local",
 	})
-}
-
-func (s *Server) launchOCRBackground(bookID, pdfPath string) {
-	s.ocrMu.Lock()
-	if oldCancel, ok := s.ocrCancel[bookID]; ok {
-		oldCancel()
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.ocrCancel[bookID] = cancel
-	s.ocrMu.Unlock()
-
-	go func() {
-		defer func() {
-			s.ocrMu.Lock()
-			delete(s.ocrCancel, bookID)
-			s.ocrMu.Unlock()
-		}()
-
-		st := s.store.GetSettings()
-		b, err := s.store.GetBook(bookID)
-		if err != nil {
-			return
-		}
-		bookDir := s.store.BookDir(bookID)
-
-		chapters, lang, err := ocr.RunPaddleOCRBook(
-			ctx,
-			pdfPath,
-			bookDir,
-			st.PaddleToken,
-			st.PaddleModel,
-			b.OCRJobID,
-			b.TitleOrig,
-			func(msg string) {
-				if cur, err2 := s.store.GetBook(bookID); err2 == nil {
-					cur.ParseStatus = "ocr_running"
-					cur.ParseMessage = msg
-					_ = s.store.SaveBook(cur)
-				}
-			},
-			func(jobID string) {
-				if cur, err2 := s.store.GetBook(bookID); err2 == nil {
-					cur.OCRJobID = jobID
-					_ = s.store.SaveBook(cur)
-				}
-			},
-		)
-
-		cur, err2 := s.store.GetBook(bookID)
-		if err2 != nil {
-			return
-		}
-		if err != nil {
-			cur.ParseStatus = "error"
-			cur.ParseMessage = err.Error()
-			_ = s.store.SaveBook(cur)
-			return
-		}
-		if lang != "" {
-			cur.SourceLang = lang
-		}
-		_ = s.store.SaveAllChapters(cur, chapters)
-	}()
+	return true
 }
 
 func (s *Server) handleBookSource(w http.ResponseWriter, r *http.Request) {
@@ -522,206 +544,8 @@ func (s *Server) handleBookSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := filepath.Join(s.store.BookDir(book.ID), "source."+book.SourceFormat)
+	protectBookAsset(w)
 	http.ServeFile(w, r, p)
-}
-
-func (s *Server) handleFinalizeParse(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 120*1024*1024)
-	var req struct {
-		BookID       string `json:"bookId"`
-		TitleOrig    string `json:"titleOrig"`
-		Author       string `json:"author"`
-		PageCount    int    `json:"pageCount"`
-		CoverDataURL string `json:"coverDataUrl"`
-		EmptyScan    bool   `json:"emptyScan"`
-		Chapters     []struct {
-			TitleOrig string `json:"titleOrig"`
-			StartPage int    `json:"startPage"`
-			EndPage   int    `json:"endPage"`
-			Markdown  string `json:"markdown"`
-		} `json:"chapters"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-
-	book, err := s.store.GetBook(req.BookID)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	bookDir := s.store.BookDir(book.ID)
-
-	if strings.HasPrefix(req.CoverDataURL, "data:image/") {
-		if comma := strings.Index(req.CoverDataURL, ","); comma > 0 {
-			if rawImg, err := base64.StdEncoding.DecodeString(req.CoverDataURL[comma+1:]); err == nil && len(rawImg) > 0 {
-				_ = os.WriteFile(filepath.Join(bookDir, "cover.img"), rawImg, 0o644)
-				book.HasCover = true
-			}
-		}
-	}
-
-	if req.PageCount > 0 {
-		book.PageCount = req.PageCount
-	}
-	if strings.TrimSpace(req.TitleOrig) != "" && book.TitleOrig == "" {
-		book.TitleOrig = strings.TrimSpace(req.TitleOrig)
-	}
-	if strings.TrimSpace(req.Author) != "" && book.Author == "" {
-		book.Author = strings.TrimSpace(req.Author)
-	}
-
-	if req.EmptyScan || len(req.Chapters) == 0 {
-		book.ParseStatus = "error"
-		book.ParseMessage = "未检测到内嵌文字层（该 PDF 为纯图片扫描件）。可点击「使用 PaddleOCR-VL 云端识别」提取版面与插图。"
-		_ = s.store.SaveBook(book)
-		writeJSON(w, http.StatusOK, map[string]any{"book": book, "emptyScan": true})
-		return
-	}
-
-	var chapters []storage.Chapter
-	var sample strings.Builder
-	for idx, c := range req.Chapters {
-		blocks := parser.MarkdownToBlocks(c.Markdown, idx+1)
-		if len(blocks) == 0 {
-			continue
-		}
-		if sample.Len() < 3000 {
-			sample.WriteString(c.Markdown)
-		}
-		chapters = append(chapters, storage.Chapter{
-			Number:    len(chapters) + 1,
-			TitleOrig: strings.TrimSpace(c.TitleOrig),
-			StartPage: c.StartPage,
-			EndPage:   c.EndPage,
-			Blocks:    blocks,
-		})
-	}
-
-	if len(chapters) == 0 {
-		book.ParseStatus = "error"
-		book.ParseMessage = "未提取到有效正文段落，建议切换至 PaddleOCR-VL 云端识别。"
-		_ = s.store.SaveBook(book)
-		writeJSON(w, http.StatusOK, map[string]any{"book": book, "emptyScan": true})
-		return
-	}
-
-	book.SourceLang = parser.DetectLanguage(sample.String())
-	if err := s.store.SaveAllChapters(book, chapters); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	fresh, _ := s.store.GetBook(book.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"book": fresh})
-}
-
-func (s *Server) handleReparseBook(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		BookID string `json:"bookId"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	book, err := s.store.GetBook(req.BookID)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	js := s.engine.GetStatus()
-	if js.Running && js.BookID == book.ID {
-		s.engine.Stop()
-	}
-
-	bookDir := s.store.BookDir(book.ID)
-	srcPath := filepath.Join(bookDir, "source."+book.SourceFormat)
-	if _, err := os.Stat(srcPath); err != nil {
-		writeErr(w, http.StatusBadRequest, errors.New("未找到原始书籍文件，无法重新识别目录"))
-		return
-	}
-
-	if book.SourceFormat == "epub" {
-		saved := s.collectExistingTranslations(book)
-		meta, chapters, err := parser.ParseEPUBFile(srcPath, bookDir)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		applyPreservedTranslations(chapters, saved)
-		if meta.Title != "" && book.TitleOrig == "" {
-			book.TitleOrig = meta.Title
-		}
-		if meta.Author != "" && book.Author == "" {
-			book.Author = meta.Author
-		}
-		if meta.Language != "" {
-			book.SourceLang = meta.Language
-		}
-		book.HasCover = book.HasCover || meta.HasCover
-		book.ParserVersion = storage.CurrentEPUBParserVersion
-		if err := s.store.SaveAllChapters(book, chapters); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		fresh, _ := s.store.GetBook(book.ID)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"book":               fresh,
-			"needsLocalPdfParse": false,
-		})
-		return
-	}
-
-	book.ParseStatus = "parsing_local"
-	book.ParseMessage = "正在重新识别 PDF 目录与章节结构…"
-	_ = s.store.SaveBook(book)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"book":               book,
-		"needsLocalPdfParse": true,
-	})
-}
-
-func (s *Server) handleStartOCR(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		BookID string `json:"bookId"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	st := s.store.GetSettings()
-	if strings.TrimSpace(st.PaddleToken) == "" {
-		writeErr(w, http.StatusBadRequest, errors.New("请先在右上角「设置」中填入 PaddleOCR AI Studio Token"))
-		return
-	}
-	book, err := s.store.GetBook(req.BookID)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	pdfPath := filepath.Join(s.store.BookDir(book.ID), "source.pdf")
-	if _, err := os.Stat(pdfPath); err != nil {
-		writeErr(w, http.StatusBadRequest, errors.New("未找到源 PDF 文件"))
-		return
-	}
-	book.ExtractMode = "paddle_ocr"
-	book.ParseStatus = "ocr_running"
-	book.ParseMessage = "正在提交 PaddleOCR-VL 云端版面识别…"
-	_ = s.store.SaveBook(book)
-	s.launchOCRBackground(book.ID, pdfPath)
-	writeJSON(w, http.StatusOK, map[string]any{"book": book})
 }
 
 func (s *Server) handleBookDetail(w http.ResponseWriter, r *http.Request) {
@@ -743,30 +567,32 @@ func (s *Server) handleUpdateBookMeta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		BookID     string `json:"bookId"`
-		TitleZh    string `json:"titleZh"`
-		TitleOrig  string `json:"titleOrig"`
-		Author     string `json:"author"`
-		SourceLang string `json:"sourceLang"`
+		BookID     string  `json:"bookId"`
+		TitleZh    *string `json:"titleZh"`
+		TitleOrig  *string `json:"titleOrig"`
+		Author     *string `json:"author"`
+		SourceLang *string `json:"sourceLang"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	book, err := s.store.GetBook(req.BookID)
+	book, err := s.store.UpdateBook(req.BookID, func(book *storage.BookProject) error {
+		if req.TitleZh != nil {
+			book.TitleZh = strings.TrimSpace(*req.TitleZh)
+		}
+		if req.TitleOrig != nil && strings.TrimSpace(*req.TitleOrig) != "" {
+			book.TitleOrig = strings.TrimSpace(*req.TitleOrig)
+		}
+		if req.Author != nil {
+			book.Author = strings.TrimSpace(*req.Author)
+		}
+		if req.SourceLang != nil && *req.SourceLang != "" {
+			book.SourceLang = *req.SourceLang
+		}
+		return nil
+	})
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	book.TitleZh = strings.TrimSpace(req.TitleZh)
-	if strings.TrimSpace(req.TitleOrig) != "" {
-		book.TitleOrig = strings.TrimSpace(req.TitleOrig)
-	}
-	book.Author = strings.TrimSpace(req.Author)
-	if req.SourceLang != "" {
-		book.SourceLang = req.SourceLang
-	}
-	if err := s.store.SaveBook(book); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -779,31 +605,53 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		BookID string `json:"bookId"`
+		BookID    string `json:"bookId"`
+		ClearChat bool   `json:"clearChat"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	js := s.engine.GetStatus()
-	if js.Running && js.BookID == req.BookID {
-		s.engine.Stop()
+	// Only remove a thread when the reader confirmed that scope in the UI.
+	// Older clients did not mention chat history in their delete dialog.
+	if req.ClearChat {
+		book, err := s.store.GetBook(req.BookID)
+		if err != nil || book.ID != req.BookID {
+			writeErr(w, http.StatusNotFound, errors.New("找不到要移除的书籍"))
+			return
+		}
 	}
-	s.ocrMu.Lock()
-	if c, ok := s.ocrCancel[req.BookID]; ok {
-		c()
+	if err := s.engine.StopBook(r.Context(), req.BookID); err != nil {
+		writeErr(w, http.StatusConflict, err)
+		return
 	}
-	s.ocrMu.Unlock()
-
+	if err := s.stopOCR(r.Context(), req.BookID); err != nil {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
 	if err := s.store.DeleteBook(req.BookID); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	var warning string
+	if req.ClearChat {
+		if err := s.plugins.Chat.Clear(req.BookID); err != nil {
+			warning = "书籍已移除，但未能清除本书的本地伴读记录"
+		}
+	}
 	books, _ := s.store.ListBooks()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "books": books})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "books": books, "warning": warning})
+}
+
+// Treat book assets as untrusted content even if opened as a document.
+func protectBookAsset(w http.ResponseWriter) {
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 }
 
 func (s *Server) handleBookCover(w http.ResponseWriter, r *http.Request) {
+	protectBookAsset(w)
 	id := r.URL.Query().Get("id")
 	p := filepath.Join(s.store.BookDir(id), "cover.img")
 	raw, err := os.ReadFile(p)
@@ -817,6 +665,7 @@ func (s *Server) handleBookCover(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBookImg(w http.ResponseWriter, r *http.Request) {
+	protectBookAsset(w)
 	id := r.URL.Query().Get("id")
 	file := filepath.Base(r.URL.Query().Get("file"))
 	if file == "" || file == "." || file == ".." {
@@ -844,42 +693,53 @@ func (s *Server) handleSaveBlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		BookID     string  `json:"bookId"`
-		ChapterNum int     `json:"chapterNum"`
-		BlockID    string  `json:"blockId"`
-		Zh         string  `json:"zh"`
-		TitleZh    *string `json:"titleZh,omitempty"`
+		BookID        string  `json:"bookId"`
+		ChapterNum    int     `json:"chapterNum"`
+		BlockID       string  `json:"blockId"`
+		Zh            string  `json:"zh"`
+		TitleZh       *string `json:"titleZh,omitempty"`
+		ParseRevision *string `json:"parseRevision,omitempty"`
+		Original      *string `json:"original,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	ch, err := s.store.GetChapter(req.BookID, req.ChapterNum)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
+	if req.BlockID == "" && req.TitleZh == nil {
+		writeErr(w, http.StatusBadRequest, errors.New("未指定要保存的段落或章节标题"))
 		return
 	}
 	var updatedBlock *storage.Block
-	if req.TitleZh != nil {
-		ch.TitleZh = strings.TrimSpace(*req.TitleZh)
-	}
-	if req.BlockID != "" {
-		for i := range ch.Blocks {
-			if ch.Blocks[i].ID == req.BlockID {
-				ch.Blocks[i].Zh = strings.TrimSpace(req.Zh)
-				if ch.Blocks[i].Zh != "" {
-					ch.Blocks[i].Status = "edited"
-					ch.Blocks[i].Error = ""
-				} else {
-					ch.Blocks[i].Status = "pending"
-				}
-				b := ch.Blocks[i]
-				updatedBlock = &b
-				break
-			}
+	var ch *storage.Chapter
+	book, err := s.store.UpdateChapter(req.BookID, req.ChapterNum, func(cur *storage.Chapter, b *storage.BookProject) error {
+		if req.ParseRevision != nil && *req.ParseRevision != b.ParseRevision {
+			return storage.ErrConflict
 		}
-	}
-	book, err := s.store.SaveChapterAndRefreshStats(req.BookID, ch)
+		ch = cur
+		if req.TitleZh != nil {
+			ch.TitleZh = strings.TrimSpace(*req.TitleZh)
+			ch.TitleEdited = ch.TitleZh != ""
+		}
+		if req.BlockID == "" {
+			return nil
+		}
+		for i := range ch.Blocks {
+			blk := &ch.Blocks[i]
+			if blk.ID != req.BlockID {
+				continue
+			}
+			if req.Original != nil && blk.Orig != *req.Original {
+				return storage.ErrConflict
+			}
+			blk.Zh, blk.Status, blk.Error = strings.TrimSpace(req.Zh), "edited", ""
+			if blk.Zh == "" {
+				blk.Status = "pending"
+			}
+			updatedBlock = blk
+			return nil
+		}
+		return fmt.Errorf("段落不存在: %w", os.ErrNotExist)
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -893,15 +753,16 @@ func (s *Server) handleRetranslateBlock(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		BookID     string `json:"bookId"`
-		ChapterNum int    `json:"chapterNum"`
-		BlockID    string `json:"blockId"`
+		BookID        string  `json:"bookId"`
+		ChapterNum    int     `json:"chapterNum"`
+		BlockID       string  `json:"blockId"`
+		ParseRevision *string `json:"parseRevision,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	blk, book, err := s.engine.TranslateSingleBlock(r.Context(), req.BookID, req.ChapterNum, req.BlockID)
+	blk, book, err := s.engine.TranslateSingleBlock(r.Context(), req.BookID, req.ChapterNum, req.BlockID, req.ParseRevision)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -915,20 +776,36 @@ func (s *Server) handleSaveGlossary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		BookID  string `json:"bookId"`
-		RawText string `json:"rawText"`
+		BookID      string   `json:"bookId"`
+		RawText     string   `json:"rawText"`
+		BaseSources []string `json:"baseSources,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	book, err := s.store.GetBook(req.BookID)
+	edited := translator.ParseGlossaryText(req.RawText)
+	book, err := s.store.UpdateBook(req.BookID, func(cur *storage.BookProject) error {
+		previous := cur.Glossary
+		cur.Glossary = edited
+		// Keep terms discovered while the glossary editor was open. A user
+		// may still explicitly remove any terms from the original list.
+		if req.BaseSources != nil {
+			seen := make(map[string]bool, len(req.BaseSources))
+			for _, key := range req.BaseSources {
+				seen[strings.ToLower(strings.TrimSpace(key))] = true
+			}
+			var extra []storage.GlossaryEntry
+			for _, g := range previous {
+				if !seen[strings.ToLower(strings.TrimSpace(g.Source))] {
+					extra = append(extra, g)
+				}
+			}
+			cur.MergeGlossary(extra)
+		}
+		return nil
+	})
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	book.Glossary = translator.ParseGlossaryText(req.RawText)
-	if err := s.store.SaveBook(book); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -971,15 +848,18 @@ func (s *Server) handleStartTranslate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		BookID     string `json:"bookId"`
-		ChapterNum int    `json:"chapterNum"`
-		Force      bool   `json:"force"`
+		BookID        string  `json:"bookId"`
+		ChapterNum    int     `json:"chapterNum"`
+		Force         bool    `json:"force"`
+		FailedOnly    bool    `json:"failedOnly"`
+		ParseRevision *string `json:"parseRevision,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := s.engine.StartTranslate(req.BookID, req.ChapterNum, req.Force); err != nil {
+	options := translator.JobOptions{Force: req.Force, FailedOnly: req.FailedOnly}
+	if err := s.engine.StartJob(req.BookID, req.ChapterNum, options, req.ParseRevision); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -999,10 +879,16 @@ func (s *Server) handleTranslateStatus(w http.ResponseWriter, r *http.Request) {
 	bookID := r.URL.Query().Get("bookId")
 	js := s.engine.GetStatus()
 	var book *storage.BookProject
+	if bookID == "" {
+		bookID = js.BookID
+	}
 	if bookID != "" {
-		book, _ = s.store.GetBook(bookID)
-	} else if js.BookID != "" {
-		book, _ = s.store.GetBook(js.BookID)
+		var err error
+		book, err = s.store.GetBookIfChanged(bookID, r.URL.Query().Get("since"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"jobStatus": js,
@@ -1035,19 +921,14 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var data []byte
-	var fname string
+	var outPath string
+	var size int64
 	var err error
-
 	switch req.Format {
-	case "epub_zh":
-		data, fname, err = exporter.BuildEPUBBytes(s.store, req.BookID, false)
-	case "epub_bi":
-		data, fname, err = exporter.BuildEPUBBytes(s.store, req.BookID, true)
-	case "md_zh":
-		data, fname, err = exporter.BuildMarkdownZip(s.store, req.BookID, false)
-	case "md_bi":
-		data, fname, err = exporter.BuildMarkdownZip(s.store, req.BookID, true)
+	case "epub_orig", "md_orig":
+		outPath, size, err = exporter.ExportOriginalFile(s.store, req.BookID, req.Format == "md_orig")
+	case "epub_zh", "epub_bi", "md_zh", "md_bi":
+		outPath, size, err = exporter.ExportFile(s.store, req.BookID, strings.HasSuffix(req.Format, "_bi"), strings.HasPrefix(req.Format, "md_"))
 	default:
 		writeErr(w, http.StatusBadRequest, errors.New("未知导出格式"))
 		return
@@ -1056,13 +937,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-
-	outPath := filepath.Join(s.store.ExportsDir(), fname)
-	if err := os.WriteFile(outPath, data, 0o644); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
-
+	fname := filepath.Base(outPath)
 	if req.Reveal {
 		_ = exec.Command("explorer.exe", "/select,", outPath).Start()
 	}
@@ -1071,7 +946,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		"ok":       true,
 		"fileName": fname,
 		"fullPath": outPath,
-		"sizeKB":   len(data) / 1024,
+		"sizeKB":   size / 1024,
 	})
 }
 
@@ -1097,7 +972,14 @@ func (s *Server) handleOpenURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := strings.TrimSpace(req.URL)
-	if !strings.HasPrefix(u, "https://aistudio.baidu.com/") {
+	allowed := strings.HasPrefix(u, "https://aistudio.baidu.com/")
+	for _, p := range storage.DefaultPresets() {
+		if p.Guide != "" && u == p.Guide {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
 		writeErr(w, http.StatusBadRequest, errors.New("不支持的外部链接"))
 		return
 	}
@@ -1106,7 +988,11 @@ func (s *Server) handleOpenURL(w http.ResponseWriter, r *http.Request) {
 		HideWindow:    true,
 		CreationFlags: 0x08000000,
 	}
-	_ = cmd.Start()
+	if err := cmd.Start(); err != nil {
+		writeErr(w, http.StatusInternalServerError, errors.New("系统未能打开链接"))
+		return
+	}
+	go cmd.Wait()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1134,7 +1020,7 @@ func (s *Server) handlePickDir(w http.ResponseWriter, r *http.Request) {
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-$dlg.Description = '选择 PandBooks 书库与导出存储目录（推荐 E 盘等非系统盘）'
+$dlg.Description = '选择` + brand.Name + `书库与导出存储目录（推荐 E 盘等非系统盘）'
 $dlg.UseDescriptionForTitle = $true
 $dlg.ShowNewFolderButton = $true
 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
@@ -1163,8 +1049,8 @@ func (s *Server) handleMigrateDataDir(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if s.engine.IsRunning() {
-		writeErr(w, http.StatusConflict, errors.New("当前正在翻译，请先暂停翻译后再迁移存储目录"))
+	if s.engine.IsRunning() || s.ocrActive("") {
+		writeErr(w, http.StatusConflict, errors.New("请先暂停翻译并等待 OCR 完成后再迁移存储目录"))
 		return
 	}
 	var req struct {
@@ -1184,6 +1070,219 @@ func (s *Server) handleMigrateDataDir(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"storage":  info,
 		"books":    books,
-		"settings": s.store.GetSettings(),
+		"settings": s.store.GetSettings().ForUI(),
+	})
+}
+
+/* ==================== Plugin System & Built-in Plugins ==================== */
+
+func (s *Server) handleOpenPluginsDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	_ = exec.Command("explorer.exe", s.store.PluginsDir()).Start()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAssistantHistory(w http.ResponseWriter, r *http.Request) {
+	bookID := r.URL.Query().Get("bookId")
+	messages, err := s.plugins.Chat.History(bookID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages": messages,
+	})
+}
+
+func (s *Server) handleAssistantClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		BookID string `json:"bookId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.plugins.Chat.Clear(req.BookID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAssistantAsk(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.plugins.IsEnabled(plugins.PluginAIAssistant) {
+		writeErr(w, http.StatusForbidden, errors.New("AI 伴读助手插件未启用"))
+		return
+	}
+	var req plugins.AskRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	flusher, _ := w.(http.Flusher)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	emit := func(payload map[string]any) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+			cancel()
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	msg, err := s.plugins.Chat.Ask(ctx, req, func(accum string) {
+		emit(map[string]any{"accum": accum})
+	})
+	if err != nil {
+		emit(map[string]any{"error": err.Error()})
+		return
+	}
+	emit(map[string]any{"done": true, "message": msg})
+}
+
+func (s *Server) handleVocabList(w http.ResponseWriter, r *http.Request) {
+	bookID := r.URL.Query().Get("bookId")
+	items, err := s.plugins.Vocab.List(bookID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":      items,
+		"totalCount": s.plugins.Vocab.Count(),
+	})
+}
+
+func (s *Server) handleVocabAdd(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.plugins.IsEnabled(plugins.PluginVocabBook) {
+		writeErr(w, http.StatusForbidden, errors.New("生词本插件未启用"))
+		return
+	}
+	var req plugins.AddVocabRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	item, err := s.plugins.LookupAndAdd(r.Context(), req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"item":       item,
+		"totalCount": s.plugins.Vocab.Count(),
+	})
+}
+
+func (s *Server) handleVocabMaster(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID       string `json:"id"`
+		Mastered bool   `json:"mastered"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	items, err := s.plugins.Vocab.SetMastered(req.ID, req.Mastered)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":      items,
+		"totalCount": len(items),
+	})
+}
+
+func (s *Server) handleVocabDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	items, err := s.plugins.Vocab.Delete(req.ID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":      items,
+		"totalCount": len(items),
+	})
+}
+
+func (s *Server) handleVocabExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		BookID string `json:"bookId"`
+		Format string `json:"format"` // "anki" | "md"
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var content, ext string
+	var err error
+	if req.Format == "anki" {
+		content, err = s.plugins.Vocab.ExportAnkiTSV(req.BookID)
+		ext = "tsv"
+	} else {
+		content, err = s.plugins.Vocab.ExportMarkdown(req.BookID)
+		ext = "md"
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	fname := fmt.Sprintf("%s_生词本_%s.%s", brand.Name, time.Now().Format("20060102_1504"), ext)
+	outPath := filepath.Join(s.store.ExportsDir(), fname)
+	if err := atomicfile.WriteBytes(outPath, []byte(content)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	_ = exec.Command("explorer.exe", "/select,", outPath).Start()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"fileName": fname,
+		"fullPath": outPath,
 	})
 }

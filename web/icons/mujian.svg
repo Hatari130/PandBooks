@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 100 100">
+  <title>幕间</title>
+  <defs>
+    <linearGradient id="paper" x1="0" x2="0" y1="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#f9f9f9"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" x2="0.2" y1="0" y2="1">
+      <stop stop-color="#252525"/>
+      <stop offset=".22" stop-color="#101010"/>
+      <stop offset=".84" stop-color="#0a0a0a"/>
+      <stop offset="1" stop-color="#1c1c1c"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .compact,.progress {display:none}
+    @media (max-width:24px) {
+      .detail {display:none}
+      .compact {display:inline}
+    }
+    .working .progress {display:inline}
+  </style>
+  <path fill="url(#paper)" stroke="#dedede" stroke-width=".8"
+        d="M35 1H65C78 1 85 2 91 8S99 21 99 35V65C99 79 97 86 91 92S78 99 65 99H35C22 99 15 98 9 92S1 79 1 65V35C1 21 3 14 9 8S22 1 35 1Z"/>
+  <g class="detail">
+    <rect x="26" y="19" width="18.5" height="63" rx="3.6" fill="url(#ink)"/>
+    <path d="M26 69.5H44.5M26 74H44.5" stroke="white" stroke-width="1.8"/>
+    <g transform="rotate(-11 61 50)">
+      <rect x="52" y="18.5" width="18.5" height="63" rx="3.6" fill="url(#ink)"/>
+      <circle cx="61.25" cy="72" r="2.9" fill="white"/>
+    </g>
+  </g>
+  <g class="compact" fill="#0c0c0c">
+    <rect x="24.5" y="19" width="19" height="63" rx="4"/>
+    <path d="M24.5 68.75H43.5" stroke="white" stroke-width="5"/>
+    <rect x="54" y="18.5" width="19" height="63" rx="4" transform="rotate(-11 63.5 50)"/>
+  </g>
+  <g class="progress">
+    <rect x="34" y="68" width="65" height="30" rx="15" stroke="white" stroke-width="4" fill="#101010"/>
+    <path d="M50 83h.1M66 83h.1M82 83h.1" stroke="white" stroke-width="8.5" stroke-linecap="round"/>
+  </g>
+</svg>

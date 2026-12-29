@@ -1,0 +1,7 @@
+# Use consistent bytes for the embedded UI and approved plugin packages,
+# including on Windows machines with core.autocrlf enabled.
+* text=auto eol=lf
+*.syso binary
+*.ico binary
+*.webp binary
+*.png binary

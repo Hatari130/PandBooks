@@ -7,34 +7,45 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"bookpress/internal/atomicfile"
 )
 
 type StorageInfo struct {
-	DataDir      string `json:"dataDir"`
-	ExportsDir   string `json:"exportsDir"`
-	PortableDir  string `json:"portableDir"`
-	DefaultDir   string `json:"defaultDir"`
-	WebViewDir   string `json:"webViewDir"`
-	Mode         string `json:"mode"` // "portable" | "custom" | "default"
-	BooksBytes   int64  `json:"booksBytes"`
-	SourcesBytes int64  `json:"sourcesBytes"`
-	ExportsBytes int64  `json:"exportsBytes"`
-	WebViewBytes int64  `json:"webViewBytes"`
-	BookCount    int    `json:"bookCount"`
+	DataDir         string `json:"dataDir"`
+	ExportsDir      string `json:"exportsDir"`
+	PortableDir     string `json:"portableDir"`
+	DefaultDir      string `json:"defaultDir"`
+	WebViewDir      string `json:"webViewDir"`
+	Mode            string `json:"mode"` // "portable" | "custom" | "default"
+	BooksBytes      int64  `json:"booksBytes"`
+	SourcesBytes    int64  `json:"sourcesBytes"`
+	ExportsBytes    int64  `json:"exportsBytes"`
+	WebViewBytes    int64  `json:"webViewBytes"`
+	BookCount       int    `json:"bookCount"`
+	PluginsBytes    int64  `json:"pluginsBytes"`
+	PluginDataBytes int64  `json:"pluginDataBytes"`
+	ExternalExports bool   `json:"externalExports"`
+	CacheInfo
+	MigrationNote string `json:"migrationNote,omitempty"`
 }
 
 type Store struct {
-	mu       sync.RWMutex
-	rootDir  string
-	mode     string
-	settings AppSettings
+	mu             sync.RWMutex
+	rootDir        string
+	mode           string
+	settings       AppSettings
+	versions       map[string]string
+	recoveryErrors map[string]error
 }
 
 func DefaultDataDir() string {
@@ -74,37 +85,6 @@ func WebViewCacheDir() string {
 	dir := filepath.Join(LocalCacheDir(), "WebView2")
 	_ = os.MkdirAll(dir, 0o755)
 	return dir
-}
-
-// TrimWebViewCache cleans disposable Chromium caches in LocalAppData when oversized
-// and removes any legacy WebView2 folder that used to live in Roaming AppData.
-func TrimWebViewCache() {
-	// Clean old Roaming WebView2 folder if present
-	oldWV := filepath.Join(DefaultDataDir(), "WebView2")
-	if fi, err := os.Stat(oldWV); err == nil && fi.IsDir() {
-		_ = os.RemoveAll(oldWV)
-	}
-
-	wvDir := WebViewCacheDir()
-	total := dirSizeBytes(wvDir)
-	const maxCacheBytes = 64 * 1024 * 1024
-	if total <= maxCacheBytes {
-		return
-	}
-	eb := filepath.Join(wvDir, "EBWebView")
-	disposable := []string{
-		filepath.Join(eb, "Crashpad"),
-		filepath.Join(eb, "GPUPersistentCache"),
-		filepath.Join(eb, "ShaderCache"),
-		filepath.Join(eb, "component_crx_cache"),
-		filepath.Join(eb, "extensions_crx_cache"),
-		filepath.Join(eb, "Default", "Cache"),
-		filepath.Join(eb, "Default", "Code Cache"),
-		filepath.Join(eb, "Default", "GPUCache"),
-	}
-	for _, d := range disposable {
-		_ = os.RemoveAll(d)
-	}
 }
 
 func pointerFilePath() string {
@@ -189,7 +169,8 @@ func NewStore(rootDir string) *Store {
 	}
 	_ = os.MkdirAll(filepath.Join(rootDir, "books"), 0o755)
 	_ = os.MkdirAll(filepath.Join(rootDir, "exports"), 0o755)
-	s := &Store{rootDir: rootDir, mode: mode}
+	s := &Store{rootDir: rootDir, mode: mode, versions: make(map[string]string), recoveryErrors: make(map[string]error)}
+	s.recoverPending()
 	s.settings = s.loadSettings()
 	return s
 }
@@ -220,6 +201,24 @@ func (s *Store) BookDir(bookID string) string {
 	return filepath.Join(s.rootDir, "books", sanitizeID(bookID))
 }
 
+func (s *Store) PluginsDir() string {
+	s.mu.RLock()
+	root := s.rootDir
+	s.mu.RUnlock()
+	dir := filepath.Join(root, "plugins")
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+func (s *Store) PluginDataDir(pluginID string) string {
+	s.mu.RLock()
+	root := s.rootDir
+	s.mu.RUnlock()
+	dir := filepath.Join(root, "plugins-data", sanitizeID(pluginID))
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
 func (s *Store) bookDirUnlocked(bookID string) string {
 	return filepath.Join(s.rootDir, "books", sanitizeID(bookID))
 }
@@ -227,7 +226,7 @@ func (s *Store) bookDirUnlocked(bookID string) string {
 func dirSizeBytes(root string) int64 {
 	var total int64
 	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && info != nil && !info.IsDir() {
+		if err == nil && info != nil && info.Mode().IsRegular() {
 			total += info.Size()
 		}
 		return nil
@@ -245,50 +244,9 @@ func copyFileSafe(src, dst string) error {
 	}
 	defer in.Close()
 
-	tmp := dst + ".part"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
+	return atomicfile.Write(dst, func(out io.Writer) error {
+		_, err := io.Copy(out, in)
 		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, dst)
-}
-
-func copyDirRecursive(src, dst string) error {
-	fi, err := os.Stat(src)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !fi.IsDir() {
-		return copyFileSafe(src, dst)
-	}
-	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return err
-	}
-	return filepath.Walk(src, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil || rel == "." {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		if info.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		return copyFileSafe(path, target)
 	})
 }
 
@@ -304,8 +262,6 @@ func (s *Store) GetStorageInfo() StorageInfo {
 	if customExp != "" && filepath.IsAbs(customExp) {
 		exportsDir = customExp
 	}
-	wvDir := WebViewCacheDir()
-
 	var booksBytes, sourcesBytes int64
 	bookCount := 0
 	if entries, err := os.ReadDir(booksDir); err == nil {
@@ -313,10 +269,14 @@ func (s *Store) GetStorageInfo() StorageInfo {
 			if !ent.IsDir() {
 				continue
 			}
-			bookCount++
 			bDir := filepath.Join(booksDir, ent.Name())
+			// Uploads have a working directory before the first book is saved.
+			// Count their bytes without inflating the number of books.
+			if info, err := os.Lstat(filepath.Join(bDir, "book.json")); err == nil && info.Mode().IsRegular() {
+				bookCount++
+			}
 			_ = filepath.Walk(bDir, func(p string, info os.FileInfo, err error) error {
-				if err == nil && info != nil && !info.IsDir() {
+				if err == nil && info != nil && info.Mode().IsRegular() {
 					booksBytes += info.Size()
 					low := strings.ToLower(info.Name())
 					if strings.HasPrefix(low, "source.") {
@@ -328,108 +288,27 @@ func (s *Store) GetStorageInfo() StorageInfo {
 		}
 	}
 
+	// A custom export destination can be a shared directory or even a drive.
+	// Do not crawl unrelated contents or count them as library data.
+	external := !samePath(exportsDir, filepath.Join(root, "exports"))
+	cache := cacheInfo(root, exportsDir)
 	return StorageInfo{
-		DataDir:      root,
-		ExportsDir:   exportsDir,
-		PortableDir:  PortableDataDir(),
-		DefaultDir:   DefaultDataDir(),
-		WebViewDir:   wvDir,
-		Mode:         mode,
-		BooksBytes:   booksBytes,
-		SourcesBytes: sourcesBytes,
-		ExportsBytes: dirSizeBytes(exportsDir),
-		WebViewBytes: dirSizeBytes(wvDir),
-		BookCount:    bookCount,
+		DataDir:         root,
+		ExportsDir:      exportsDir,
+		PortableDir:     PortableDataDir(),
+		DefaultDir:      DefaultDataDir(),
+		WebViewDir:      filepath.Join(cache.CacheDir, "WebView2"),
+		Mode:            mode,
+		BooksBytes:      booksBytes,
+		SourcesBytes:    sourcesBytes,
+		ExternalExports: external,
+		ExportsBytes:    dirSizeBytes(filepath.Join(root, "exports")),
+		PluginsBytes:    dirSizeBytes(filepath.Join(root, "plugins")),
+		PluginDataBytes: dirSizeBytes(filepath.Join(root, "plugins-data")),
+		WebViewBytes:    dirSizeBytes(filepath.Join(cache.CacheDir, "WebView2")),
+		CacheInfo:       cache,
+		BookCount:       bookCount,
 	}
-}
-
-// MigrateDataDir copies books/, exports/, and settings.json to targetDir (safe across drives),
-// updates the pointer/portable marker, removes the old copies, and switches Store live.
-func (s *Store) MigrateDataDir(targetDir string, portable bool) (StorageInfo, error) {
-	if portable {
-		targetDir = PortableDataDir()
-	}
-	targetDir = strings.TrimSpace(targetDir)
-	if targetDir == "" {
-		return StorageInfo{}, errors.New("目标目录不能为空")
-	}
-	absTarget, err := filepath.Abs(filepath.Clean(targetDir))
-	if err != nil {
-		return StorageInfo{}, fmt.Errorf("无效目录路径: %w", err)
-	}
-
-	s.mu.Lock()
-	oldRoot := s.rootDir
-	if samePath(oldRoot, absTarget) {
-		s.mu.Unlock()
-		return s.GetStorageInfo(), nil
-	}
-	if isSubPath(oldRoot, absTarget) || isSubPath(absTarget, oldRoot) {
-		s.mu.Unlock()
-		return StorageInfo{}, errors.New("目标目录不能与当前数据目录互相嵌套")
-	}
-
-	if err := os.MkdirAll(filepath.Join(absTarget, "books"), 0o755); err != nil {
-		s.mu.Unlock()
-		return StorageInfo{}, fmt.Errorf("无法创建目标目录: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Join(absTarget, "exports"), 0o755); err != nil {
-		s.mu.Unlock()
-		return StorageInfo{}, fmt.Errorf("无法创建导出目录: %w", err)
-	}
-
-	// Copy books/, exports/, and settings.json safely across drives
-	if err := copyDirRecursive(filepath.Join(oldRoot, "books"), filepath.Join(absTarget, "books")); err != nil {
-		s.mu.Unlock()
-		return StorageInfo{}, fmt.Errorf("迁移书库失败: %w", err)
-	}
-	if err := copyDirRecursive(filepath.Join(oldRoot, "exports"), filepath.Join(absTarget, "exports")); err != nil {
-		s.mu.Unlock()
-		return StorageInfo{}, fmt.Errorf("迁移导出目录失败: %w", err)
-	}
-	oldSettings := filepath.Join(oldRoot, "settings.json")
-	if _, err := os.Stat(oldSettings); err == nil {
-		if err := copyFileSafe(oldSettings, filepath.Join(absTarget, "settings.json")); err != nil {
-			s.mu.Unlock()
-			return StorageInfo{}, fmt.Errorf("迁移配置文件失败: %w", err)
-		}
-	}
-
-	// Update mode & pointer file
-	pDir := PortableDataDir()
-	dDir := DefaultDataDir()
-	newMode := "custom"
-	if pDir != "" && samePath(absTarget, pDir) {
-		newMode = "portable"
-		_ = os.Remove(pointerFilePath())
-	} else if samePath(absTarget, dDir) {
-		newMode = "default"
-		_ = os.Remove(pointerFilePath())
-	} else {
-		_ = os.MkdirAll(dDir, 0o755)
-		if err := os.WriteFile(pointerFilePath(), []byte(absTarget+"\n"), 0o644); err != nil {
-			s.mu.Unlock()
-			return StorageInfo{}, fmt.Errorf("写入存储路径配置失败: %w", err)
-		}
-	}
-
-	// Clean old data after verified copy
-	_ = os.RemoveAll(filepath.Join(oldRoot, "books"))
-	_ = os.RemoveAll(filepath.Join(oldRoot, "exports"))
-	if !samePath(oldRoot, dDir) {
-		_ = os.Remove(filepath.Join(oldRoot, "settings.json"))
-		// If leaving portable mode, remove the empty PandBooks-Data folder so next launch won't re-enter portable mode
-		if pDir != "" && samePath(oldRoot, pDir) {
-			_ = os.RemoveAll(oldRoot)
-		}
-	}
-
-	s.rootDir = absTarget
-	s.mode = newMode
-	s.settings = s.loadSettings()
-	s.mu.Unlock()
-
-	return s.GetStorageInfo(), nil
 }
 
 func sanitizeID(id string) string {
@@ -451,24 +330,27 @@ func NewID(prefix string) string {
 	return fmt.Sprintf("%s_%d_%s", prefix, time.Now().Unix(), hex.EncodeToString(buf))
 }
 
-func DefaultPresets() []ProviderPreset {
-	return []ProviderPreset{
-		{Key: "deepseek", Name: "DeepSeek (官方)", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat"},
-		{Key: "openai", Name: "OpenAI / 通用中转", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini"},
-		{Key: "gemini", Name: "Google Gemini (OpenAI 兼容)", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-2.5-flash"},
-		{Key: "siliconflow", Name: "硅基流动 SiliconFlow", BaseURL: "https://api.siliconflow.cn/v1", Model: "deepseek-ai/DeepSeek-V3"},
-		{Key: "dashscope", Name: "阿里通义千问 Qwen", BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", Model: "qwen-plus"},
-		{Key: "ollama", Name: "Ollama 本地模型", BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen2.5:14b"},
-	}
+// Only these hosts are offered in the shelf and accepted by the Windows
+// browser launcher. Return a fresh list so callers cannot extend it.
+func ZLibrarySites() []string {
+	return []string{"z-library.sk", "z-lib.sk", "z-library.gy"}
 }
 
 func ensureSettingsDefaults(st *AppSettings) {
-	if st.EngineMode != "cli" && st.EngineMode != "api" {
+	// A dormant setup must never start using a previously saved key or a
+	// detected CLI after upgrading. Retain explicit API/CLI configurations.
+	switch st.EngineMode {
+	case "api", "cli":
+	case "":
 		if strings.TrimSpace(st.APIKey) != "" {
 			st.EngineMode = "api"
-		} else {
+		} else if st.CLIProvider != "" || st.CLICommand != "" {
 			st.EngineMode = "cli"
+		} else {
+			st.EngineMode = "off"
 		}
+	default:
+		st.EngineMode = "off"
 	}
 	if st.CLIProvider == "" {
 		st.CLIProvider = "claude"
@@ -476,11 +358,21 @@ func ensureSettingsDefaults(st *AppSettings) {
 	if st.Provider == "" {
 		st.Provider = "deepseek"
 	}
-	if st.BaseURL == "" {
-		st.BaseURL = "https://api.deepseek.com/v1"
+	if preset, ok := Provider(st.Provider); ok {
+		if st.BaseURL == "" {
+			st.BaseURL = preset.BaseURL
+		}
+		// Replace the prefilled, retired alias only on unused legacy setups.
+		unusedLegacy := st.Provider == "deepseek" && st.Model == "deepseek-chat" && st.APIKey == "" && st.BaseURL == preset.BaseURL && st.EngineMode != "api" && len(st.APIProfiles) == 0
+		if st.Model == "" || unusedLegacy {
+			st.Model = preset.Model
+		}
+		if st.APIRegion == "" {
+			st.APIRegion = preset.Region
+		}
 	}
-	if st.Model == "" {
-		st.Model = "deepseek-chat"
+	if st.APISourceLang == "" {
+		st.APISourceLang = "auto"
 	}
 	if st.TargetLang == "" {
 		st.TargetLang = "简体中文"
@@ -490,6 +382,10 @@ func ensureSettingsDefaults(st *AppSettings) {
 	}
 	if st.Concurrency < 1 {
 		st.Concurrency = 3
+		if st.EngineMode == "cli" {
+			// Each CLI translation worker can start a full desktop-sized process.
+			st.Concurrency = 1
+		}
 	} else if st.Concurrency > 8 {
 		st.Concurrency = 8
 	}
@@ -505,7 +401,16 @@ func ensureSettingsDefaults(st *AppSettings) {
 		st.PaddleModel = "PaddleOCR-VL-1.8"
 	}
 	if st.Theme != "dark" && st.Theme != "light" {
-		st.Theme = "dark"
+		st.Theme = "light"
+	}
+	if st.ShelfView != "list" {
+		st.ShelfView = "covers"
+	}
+	if st.ShelfSort != "read" && st.ShelfSort != "title" {
+		st.ShelfSort = "added"
+	}
+	if sites := ZLibrarySites(); !slices.Contains(sites, st.ZLibrarySite) {
+		st.ZLibrarySite = sites[0]
 	}
 }
 
@@ -514,23 +419,50 @@ func (s *Store) loadSettings() AppSettings {
 	st := AppSettings{MinimizeToTray: true}
 	if raw, err := os.ReadFile(p); err == nil {
 		_ = json.Unmarshal(raw, &st)
+	} else if errors.Is(err, os.ErrNotExist) {
+		// A fresh reader works without any account or third-party program.
+		// Detection is a suggestion, never consent to send text to a provider.
+		st.EngineMode, st.Concurrency = "off", 1
 	}
 	ensureSettingsDefaults(&st)
+	if st.APIKey == "" {
+		st.APIKey, _ = st.savedKey(st.Provider, st.BaseURL, st.APIID)
+	}
 	return st
 }
 
 func (s *Store) GetSettings() AppSettings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.settings
+	st := s.settings
+	st.APIProfiles = maps.Clone(st.APIProfiles)
+	st.DisabledPlugins = append([]string(nil), st.DisabledPlugins...)
+	return st
 }
 
 func (s *Store) SaveSettings(st AppSettings) error {
+	return s.UpdateSettings(func(current *AppSettings) { *current = st })
+}
+
+func (s *Store) UpdateSettings(edit func(*AppSettings)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	st := s.settings
+	st.DisabledPlugins = append([]string(nil), st.DisabledPlugins...)
+	st.APIProfiles = maps.Clone(st.APIProfiles)
+	edit(&st)
 	ensureSettingsDefaults(&st)
+	if err := st.prepareProfiles(s.settings); err != nil {
+		return err
+	}
+	disk := st
+	disk.APIKey = ""
+	if err := writeJSONAtomic(filepath.Join(s.rootDir, "settings.json"), disk); err != nil {
+		return err
+	}
+	st.DisabledPlugins = append([]string(nil), st.DisabledPlugins...)
 	s.settings = st
-	return writeJSONAtomic(filepath.Join(s.rootDir, "settings.json"), st)
+	return nil
 }
 
 func writeJSONAtomic(path string, v any) error {
@@ -541,46 +473,47 @@ func writeJSONAtomic(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return atomicfile.WriteBytes(path, data)
 }
 
 func (s *Store) ListBooks() ([]BookProject, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	booksRoot := filepath.Join(s.rootDir, "books")
-	entries, err := os.ReadDir(booksRoot)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return []BookProject{}, nil
-		}
-		return nil, err
-	}
-	out := make([]BookProject, 0, len(entries))
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		metaPath := filepath.Join(booksRoot, e.Name(), "book.json")
-		raw, err := os.ReadFile(metaPath)
-		if err != nil {
-			continue
-		}
-		var b BookProject
-		if json.Unmarshal(raw, &b) == nil && b.ID != "" {
-			out = append(out, b)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].UpdatedAt.After(out[j].UpdatedAt)
-	})
-	return out, nil
+	books, _, err := s.Library()
+	return books, err
 }
 
+// Library reports unreadable projects separately so healthy books remain
+// accessible and a recovery problem never looks like an empty bookshelf.
+func (s *Store) Library() ([]BookProject, []string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	root := filepath.Join(s.rootDir, "books")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := make([]BookProject, 0, len(entries))
+	var warnings []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		id := entry.Name()
+		b, err := s.readBookUnlocked(id)
+		if err != nil {
+			// The upload handler creates a directory before book.json.
+			if os.IsNotExist(err) && s.recoveryErrors[id] == nil {
+				if ok, _ := exists(filepath.Join(root, id, "chapters")); !ok {
+					continue
+				}
+			}
+			warnings = append(warnings, fmt.Sprintf("%s · %v", id, err))
+			continue
+		}
+		out = append(out, *b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	return out, warnings, nil
+}
 func (s *Store) GetBook(bookID string) (*BookProject, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -588,6 +521,9 @@ func (s *Store) GetBook(bookID string) (*BookProject, error) {
 }
 
 func (s *Store) readBookUnlocked(bookID string) (*BookProject, error) {
+	if err := s.validateBookID(bookID); err != nil {
+		return nil, err
+	}
 	metaPath := filepath.Join(s.bookDirUnlocked(bookID), "book.json")
 	raw, err := os.ReadFile(metaPath)
 	if err != nil {
@@ -596,6 +532,9 @@ func (s *Store) readBookUnlocked(bookID string) (*BookProject, error) {
 	var b BookProject
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return nil, err
+	}
+	if b.ID != bookID {
+		return nil, errors.New("书籍标识与目录不一致")
 	}
 	if b.Chapters == nil {
 		b.Chapters = []ChapterSummary{}
@@ -606,29 +545,109 @@ func (s *Store) readBookUnlocked(bookID string) (*BookProject, error) {
 	return &b, nil
 }
 
+// GetBookIfChanged returns nil for a known revision. Unchanged status polls
+// never read or decode the book (which can contain thousands of glossary terms).
+func (s *Store) GetBookIfChanged(id, since string) (*BookProject, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if since != "" && s.versions[id] == since {
+		return nil, nil
+	}
+	b, err := s.readBookUnlocked(id)
+	if err == nil {
+		s.versions[id] = b.UpdatedAt.Format(time.RFC3339Nano)
+		if s.versions[id] == since {
+			return nil, nil
+		}
+	}
+	return b, err
+}
+
+func (s *Store) validateBookID(id string) error {
+	if id == "" || sanitizeID(id) != id {
+		return errors.New("无效的书籍标识")
+	}
+	return s.recoveryErrors[id]
+}
+
+// SaveBook creates a project. Existing projects must be edited with UpdateBook
+// so a stale snapshot can never replace newer progress or manual edits.
 func (s *Store) SaveBook(b *BookProject) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b.UpdatedAt = time.Now()
+	if err := s.validateBookID(b.ID); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(s.bookDirUnlocked(b.ID), "book.json")); !os.IsNotExist(err) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %s", os.ErrExist, b.ID)
+	}
+	return s.writeBookUnlocked(b)
+}
+
+// UpdateBook serializes read/modify/write with all chapter and glossary commits.
+// Callbacks must only edit the supplied data and must not re-enter Store.
+func (s *Store) UpdateBook(id string, edit func(*BookProject) error) (*BookProject, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := s.readBookUnlocked(id)
+	if err != nil {
+		return nil, err
+	}
+	if err := edit(b); err != nil {
+		return nil, err
+	}
+	if b.ID != id {
+		return nil, errors.New("不可更改书籍标识")
+	}
+	if err := s.writeBookUnlocked(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func nextUpdate(last time.Time) time.Time {
+	now := time.Now().Round(0)
+	if !now.After(last) {
+		return last.Add(time.Nanosecond)
+	}
+	return now
+}
+
+func prepareBook(b *BookProject) {
+	b.UpdatedAt = nextUpdate(b.UpdatedAt)
 	if b.Chapters == nil {
 		b.Chapters = []ChapterSummary{}
 	}
 	if b.Glossary == nil {
 		b.Glossary = []GlossaryEntry{}
 	}
-	return writeJSONAtomic(filepath.Join(s.bookDirUnlocked(b.ID), "book.json"), b)
 }
 
+func (s *Store) writeBookUnlocked(b *BookProject) error {
+	next := *b
+	prepareBook(&next)
+	if err := writeJSONAtomic(filepath.Join(s.bookDirUnlocked(b.ID), "book.json"), &next); err != nil {
+		return err
+	}
+	*b = next
+	s.versions[b.ID] = b.UpdatedAt.Format(time.RFC3339Nano)
+	return nil
+}
 func (s *Store) DeleteBook(bookID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dir := s.bookDirUnlocked(bookID)
-	if !strings.HasPrefix(dir, filepath.Join(s.rootDir, "books")) {
-		return errors.New("invalid book id")
+	if err := s.validateBookID(bookID); err != nil {
+		return err
 	}
-	return os.RemoveAll(dir)
+	if err := os.RemoveAll(s.bookDirUnlocked(bookID)); err != nil {
+		return err
+	}
+	delete(s.versions, bookID)
+	return nil
 }
-
 func (s *Store) GetChapter(bookID string, chapNum int) (*Chapter, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -636,7 +655,10 @@ func (s *Store) GetChapter(bookID string, chapNum int) (*Chapter, error) {
 }
 
 func (s *Store) readChapterUnlocked(bookID string, chapNum int) (*Chapter, error) {
-	p := filepath.Join(s.bookDirUnlocked(bookID), "chapters", fmt.Sprintf("ch-%03d.json", chapNum))
+	if err := s.validateBookID(bookID); err != nil {
+		return nil, err
+	}
+	p := filepath.Join(s.bookDirUnlocked(bookID), chapterPath(chapNum))
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		return nil, err
@@ -645,88 +667,13 @@ func (s *Store) readChapterUnlocked(bookID string, chapNum int) (*Chapter, error
 	if err := json.Unmarshal(raw, &ch); err != nil {
 		return nil, err
 	}
+	if ch.Number != chapNum || chapNum <= 0 {
+		return nil, errors.New("章节编号与文件不一致")
+	}
 	return &ch, nil
 }
-
-func (s *Store) SaveChapterAndRefreshStats(bookID string, ch *Chapter) (*BookProject, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	chPath := filepath.Join(s.bookDirUnlocked(bookID), "chapters", fmt.Sprintf("ch-%03d.json", ch.Number))
-	if err := writeJSONAtomic(chPath, ch); err != nil {
-		return nil, err
-	}
-
-	b, err := s.readBookUnlocked(bookID)
-	if err != nil {
-		return nil, err
-	}
-
-	summary := SummarizeChapter(ch)
-	found := false
-	for i := range b.Chapters {
-		if b.Chapters[i].Number == ch.Number {
-			b.Chapters[i] = summary
-			found = true
-			break
-		}
-	}
-	if !found {
-		b.Chapters = append(b.Chapters, summary)
-		sort.Slice(b.Chapters, func(i, j int) bool {
-			return b.Chapters[i].Number < b.Chapters[j].Number
-		})
-	}
-
-	RecomputeBookTotals(b)
-	b.UpdatedAt = time.Now()
-	if err := writeJSONAtomic(filepath.Join(s.bookDirUnlocked(bookID), "book.json"), b); err != nil {
-		return nil, err
-	}
-	return b, nil
-}
-
-func (s *Store) SaveAllChapters(b *BookProject, chapters []Chapter) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	chapDir := filepath.Join(s.bookDirUnlocked(b.ID), "chapters")
-	_ = os.RemoveAll(chapDir)
-	if err := os.MkdirAll(chapDir, 0o755); err != nil {
-		return err
-	}
-
-	summaries := make([]ChapterSummary, 0, len(chapters))
-	for i := range chapters {
-		chapters[i].Number = i + 1
-		for j := range chapters[i].Blocks {
-			if chapters[i].Blocks[j].ID == "" {
-				chapters[i].Blocks[j].ID = fmt.Sprintf("c%d-b%d", i+1, j+1)
-			}
-			if chapters[i].Blocks[j].Status == "" {
-				if chapters[i].Blocks[j].Type == "image" || chapters[i].Blocks[j].Type == "hr" {
-					chapters[i].Blocks[j].Status = "done"
-				} else {
-					chapters[i].Blocks[j].Status = "pending"
-				}
-			}
-		}
-		chPath := filepath.Join(chapDir, fmt.Sprintf("ch-%03d.json", chapters[i].Number))
-		if err := writeJSONAtomic(chPath, &chapters[i]); err != nil {
-			return err
-		}
-		summaries = append(summaries, SummarizeChapter(&chapters[i]))
-	}
-	b.Chapters = summaries
-	b.ParseStatus = "ready"
-	b.ParseMessage = ""
-	RecomputeBookTotals(b)
-	b.UpdatedAt = time.Now()
-	return writeJSONAtomic(filepath.Join(s.bookDirUnlocked(b.ID), "book.json"), b)
-}
-
 func IsTranslatableBlock(b Block) bool {
-	return (b.Type == "paragraph" || b.Type == "blockquote" || b.Type == "heading") && strings.TrimSpace(b.Orig) != ""
+	return (b.Type == "paragraph" || b.Type == "blockquote" || b.Type == "heading" || b.Type == "footnote") && strings.TrimSpace(b.Orig) != ""
 }
 
 func SummarizeChapter(ch *Chapter) ChapterSummary {
@@ -737,11 +684,17 @@ func SummarizeChapter(ch *Chapter) ChapterSummary {
 		StartPage: ch.StartPage,
 		EndPage:   ch.EndPage,
 	}
+	if ch.ExtractedTitle != "" {
+		sum.CorrectedCount++
+	}
 	for _, blk := range ch.Blocks {
 		if !IsTranslatableBlock(blk) {
 			continue
 		}
 		sum.TotalBlocks++
+		if blk.Extracted != "" {
+			sum.CorrectedCount++
+		}
 		sum.OrigChars += utf8.RuneCountInString(blk.Orig)
 		if strings.TrimSpace(blk.Zh) != "" && (blk.Status == "done" || blk.Status == "edited") {
 			sum.TranslatedCount++
@@ -787,6 +740,21 @@ func (s *Store) MergeGlossary(bookID string, incoming []GlossaryEntry) ([]Glossa
 		return nil, 0, err
 	}
 
+	added := b.MergeGlossary(incoming)
+	if added > 0 {
+		if err := s.writeBookUnlocked(b); err != nil {
+			return nil, 0, err
+		}
+	}
+	return b.Glossary, added, nil
+}
+
+// MergeGlossary can also be used inside an UpdateChapter callback to publish
+// a translated batch and its terminology in the same commit.
+func (b *BookProject) MergeGlossary(incoming []GlossaryEntry) int {
+	if len(incoming) == 0 {
+		return 0
+	}
 	seen := make(map[string]bool, len(b.Glossary))
 	for _, g := range b.Glossary {
 		k := strings.ToLower(strings.TrimSpace(g.Source))
@@ -821,13 +789,5 @@ func (s *Store) MergeGlossary(bookID string, incoming []GlossaryEntry) ([]Glossa
 		added++
 	}
 
-	if added == 0 {
-		return b.Glossary, 0, nil
-	}
-
-	b.UpdatedAt = time.Now()
-	if err := writeJSONAtomic(filepath.Join(s.bookDirUnlocked(bookID), "book.json"), b); err != nil {
-		return nil, 0, err
-	}
-	return b.Glossary, added, nil
+	return added
 }

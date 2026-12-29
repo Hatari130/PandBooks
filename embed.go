@@ -2,11 +2,13 @@ package bookpress
 
 import "embed"
 
-//go:embed all:web
+// Package only the active UI. Keep the previous artwork out of the binary.
+//
+//go:embed web/*.html web/*.css web/*.js web/*.webp web/paper-grain.svg web/icons/*.svg web/vendor
 var WebFS embed.FS
 
-//go:embed assets/panda_idle.ico
-var PandaIdleICO []byte
+//go:embed assets/mujian.ico
+var IdleICO []byte
 
-//go:embed assets/panda_working.ico
-var PandaWorkingICO []byte
+//go:embed assets/mujian_working.ico
+var WorkingICO []byte

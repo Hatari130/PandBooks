@@ -2,10 +2,9 @@ package exporter
 
 import (
 	"archive/zip"
-	"bytes"
+	"errors"
 	"fmt"
 	"html"
-	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,65 +12,77 @@ import (
 	"strings"
 	"time"
 
+	"bookpress/internal/brand"
 	"bookpress/internal/storage"
 )
 
+// Let the device decide ink and paper colours. Use type and rules for
+// hierarchy so footnotes and parallel text work in light and night modes.
 const epubCSS = `@charset "utf-8";
 body {
   font-family: "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", Georgia, serif;
   line-height: 1.88;
   margin: 0;
   padding: 0 0.6em;
-  color: #1c1917;
 }
+a { color: inherit; text-decoration: underline; }
+hr { border: 0; border-top: 1px solid currentColor; margin: 1.5em 0; }
 h1, h2, h3, h4 {
   font-family: "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
   font-weight: 600;
   line-height: 1.4;
   page-break-after: avoid;
 }
-h1 { font-size: 1.48em; margin: 1.2em 0 0.35em; border-bottom: 1px solid #d6cec2; padding-bottom: 0.35em; }
-.subtitle-orig { font-style: italic; color: #6c6256; font-size: 0.92em; margin: 0 0 1.4em; }
+h1 { font-size: 1.48em; margin: 1.2em 0 0.35em; border-bottom: 1px solid currentColor; padding-bottom: 0.35em; }
+.subtitle-orig { font-style: italic; font-size: 0.92em; margin: 0 0 1.4em; }
 h2 { font-size: 1.2em; margin: 1.45em 0 0.55em; }
-h3 { font-size: 1.06em; margin: 1.15em 0 0.45em; color: #3a342e; }
+h3 { font-size: 1.06em; margin: 1.15em 0 0.45em; }
 p { margin: 0 0 0.95em; text-align: justify; }
+sup { font-size: 0.72em; line-height: 0; vertical-align: super; font-weight: 600; margin-left: 1px; }
 blockquote {
   margin: 1em 0 1em 1em;
   padding: 0.35em 0 0.35em 0.9em;
-  border-left: 2.5px solid #9e3327;
-  color: #3d3731;
+  border-left: 2px solid currentColor;
   font-size: 0.95em;
+}
+aside.footnote {
+  border-top: 1px solid currentColor;
+  margin: 0.6em 0 1em;
+  padding-top: 0.45em;
+  font-size: 0.86em;
+  line-height: 1.62;
 }
 .orig-para {
   margin: -0.45em 0 1.15em;
   padding: 0.45em 0.75em;
-  background: #f6f1e7;
-  border-left: 2px solid #c9beb0;
-  color: #5b5349;
+  border-left: 1px solid currentColor;
   font-family: Georgia, "Times New Roman", serif;
   font-size: 0.86em;
   line-height: 1.62;
 }
 figure { margin: 1.3em 0; text-align: center; page-break-inside: avoid; }
 figure img { max-width: 100%; height: auto; }
-figcaption { font-size: 0.84em; color: #5c544b; margin-top: 0.45em; text-align: center; }
+figcaption { font-size: 0.84em; margin-top: 0.45em; text-align: center; }
 .cover-page { text-align: center; padding: 2.6em 1em; }
-.cover-kicker { font-size: 0.78em; letter-spacing: 0.18em; color: #9e3327; text-transform: uppercase; }
+.cover-kicker { font-size: 0.78em; letter-spacing: 0.18em; text-transform: uppercase; }
 .cover-title { font-size: 1.9em; margin: 0.6em 0 0.25em; border: none; }
-.cover-orig { font-style: italic; font-size: 1.1em; color: #5c544b; margin-bottom: 1.1em; }
-.cover-author { font-size: 0.98em; color: #3d3731; margin-bottom: 1.8em; }
-.cover-img { max-height: 62vh; width: auto; border: 1px solid #d6cec2; }
+.cover-orig { font-style: italic; font-size: 1.1em; margin-bottom: 1.1em; }
+.cover-author { font-size: 0.98em; margin-bottom: 1.8em; }
+.cover-page p { text-align: center; text-indent: 0; }
+.cover-img { max-width: 100%; max-height: 62vh; width: auto; }
 `
 
 var (
 	reBoldInline   = regexp.MustCompile(`\*\*([^*\n]+)\*\*`)
 	reItalicInline = regexp.MustCompile(`\*([^*\n]+)\*`)
 	reSupInline    = regexp.MustCompile(`(?i)&lt;sup&gt;([^&]{1,20})&lt;/sup&gt;`)
+	reMdFnInline   = regexp.MustCompile(`\[\^([^\]\s]{1,16})\]`)
 )
 
 func renderRichInline(raw string) string {
 	s := html.EscapeString(raw)
 	s = reSupInline.ReplaceAllString(s, "<sup>$1</sup>")
+	s = reMdFnInline.ReplaceAllString(s, "<sup>$1</sup>")
 	s = reBoldInline.ReplaceAllString(s, "<strong>$1</strong>")
 	s = reItalicInline.ReplaceAllString(s, "<em>$1</em>")
 	s = strings.ReplaceAll(s, "\n", "<br/>")
@@ -79,53 +90,44 @@ func renderRichInline(raw string) string {
 }
 
 func BuildEPUBBytes(store *storage.Store, bookID string, bilingual bool) ([]byte, string, error) {
-	book, err := store.GetBook(bookID)
-	if err != nil {
-		return nil, "", err
-	}
+	return buildBytes(store, bookID, bilingual, false)
+}
 
-	titleMain := strings.TrimSpace(book.TitleZh)
-	if titleMain == "" {
-		titleMain = book.TitleOrig
-	}
-	if bilingual {
-		titleMain += "（双语对照版）"
-	}
-
-	bookDir := store.BookDir(bookID)
+func (p *publication) epubFiles(ar *archive) error {
+	book, titleMain, bookDir, bilingual := p.book, p.title, p.dir, p.bilingual
 	imgsDir := filepath.Join(bookDir, "imgs")
-
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-
 	// 1. Uncompressed mimetype MUST be first entry in EPUB
 	mh := &zip.FileHeader{
 		Name:   "mimetype",
 		Method: zip.Store,
 	}
-	mw, err := zw.CreateHeader(mh)
+	mw, err := ar.writer.CreateHeader(mh)
 	if err != nil {
-		return nil, "", err
-	}
-	_, _ = mw.Write([]byte("application/epub+zip"))
-
-	writeDeflated := func(name string, data []byte) error {
-		w, err := zw.Create(name)
-		if err != nil {
-			return err
-		}
-		_, err = w.Write(data)
 		return err
 	}
-
-	_ = writeDeflated("META-INF/container.xml", []byte(`<?xml version="1.0" encoding="UTF-8"?>
+	if _, err = mw.Write([]byte("application/epub+zip")); err != nil {
+		return err
+	}
+	ar.add("META-INF/container.xml", []byte(`<?xml version="1.0" encoding="UTF-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
     <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
   </rootfiles>
 </container>`))
 
-	_ = writeDeflated("OEBPS/style.css", []byte(epubCSS))
+	lang, kicker, subtitle, style := "zh-CN", "数字精排译本", book.TitleOrig, epubCSS
+	if p.original {
+		kicker, subtitle = "原文重排版", ""
+		switch book.SourceLang {
+		case "zh", "zh-CN":
+			style += "\nbody { font-family: 'Songti SC', 'Source Han Serif SC', 'SimSun', serif; }\nbody > p { text-indent: 2em; margin: 0 0 .45em; line-break: strict; orphans: 2; widows: 2; }"
+		case "en", "ja", "de", "fr", "es", "ko", "it":
+			lang = book.SourceLang
+		default:
+			lang = "und"
+		}
+	}
+	ar.add("OEBPS/style.css", []byte(style))
 
 	manifestItems := []string{
 		`<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>`,
@@ -141,7 +143,13 @@ func BuildEPUBBytes(store *storage.Store, bookID string, bilingual bool) ([]byte
 
 	coverImgTag := ""
 	coverRaw, err := os.ReadFile(filepath.Join(bookDir, "cover.img"))
-	if err == nil && len(coverRaw) > 0 {
+	if err != nil && (!errors.Is(err, os.ErrNotExist) || book.HasCover) {
+		return fmt.Errorf("无法读取封面: %w", err)
+	}
+	if err == nil && len(coverRaw) == 0 && book.HasCover {
+		return errors.New("书籍封面文件为空")
+	}
+	if len(coverRaw) > 0 && !(p.original && book.ExtractMode == "scan_local") {
 		ct := http.DetectContentType(coverRaw)
 		ext := ".jpg"
 		if strings.Contains(ct, "png") {
@@ -150,38 +158,41 @@ func BuildEPUBBytes(store *storage.Store, bookID string, bilingual bool) ([]byte
 			ext = ".webp"
 		}
 		cname := "imgs/cover_main" + ext
-		_ = writeDeflated("OEBPS/"+cname, coverRaw)
+		ar.add("OEBPS/"+cname, coverRaw)
 		manifestItems = append(manifestItems, fmt.Sprintf(`<item id="cover-img" href="%s" media-type="%s" properties="cover-image"/>`, cname, ct))
 		coverImgTag = fmt.Sprintf(`<div><img class="cover-img" src="%s" alt="Cover"/></div>`, cname)
 	}
 
 	coverXHTML := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="%s">
 <head><title>%s</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
 <body class="cover-page">
-  <div class="cover-kicker">PANDBOOKS · 数字精排译本</div>
+  <div class="cover-kicker">%s · %s</div>
   <h1 class="cover-title">%s</h1>
   <p class="cover-orig">%s</p>
   <p class="cover-author">%s</p>
   %s
 </body>
 </html>`,
+		lang,
 		html.EscapeString(titleMain),
+		brand.Name,
+		kicker,
 		html.EscapeString(titleMain),
-		html.EscapeString(book.TitleOrig),
+		html.EscapeString(subtitle),
 		html.EscapeString(book.Author),
 		coverImgTag,
 	)
-	_ = writeDeflated("OEBPS/cover.xhtml", []byte(coverXHTML))
+	ar.add("OEBPS/cover.xhtml", []byte(coverXHTML))
 
 	usedImages := map[string]bool{}
 
-	for idx, csum := range book.Chapters {
-		ch, err := store.GetChapter(bookID, csum.Number)
-		if err != nil {
-			continue
+	for idx := range p.chapters {
+		if ar.err != nil {
+			return ar.err
 		}
+		ch := &p.chapters[idx]
 		chapTitle := strings.TrimSpace(ch.TitleZh)
 		if chapTitle == "" {
 			chapTitle = ch.TitleOrig
@@ -207,10 +218,16 @@ func BuildEPUBBytes(store *storage.Store, bookID string, bilingual bool) ([]byte
 					lvl = 4
 				}
 				body.WriteString(fmt.Sprintf("<h%d>%s</h%d>\n", lvl, renderRichInline(textMain), lvl))
-			case "paragraph":
+			case "paragraph", "footnote":
+				if blk.Type == "footnote" {
+					body.WriteString("<aside class=\"footnote\">\n")
+				}
 				body.WriteString(fmt.Sprintf("<p>%s</p>\n", renderRichInline(textMain)))
 				if bilingual && strings.TrimSpace(blk.Zh) != "" && strings.TrimSpace(blk.Orig) != "" {
 					body.WriteString(fmt.Sprintf(`<p class="orig-para">%s</p>`+"\n", renderRichInline(blk.Orig)))
+				}
+				if blk.Type == "footnote" {
+					body.WriteString("</aside>\n")
 				}
 			case "blockquote":
 				body.WriteString(fmt.Sprintf("<blockquote><p>%s</p></blockquote>\n", renderRichInline(textMain)))
@@ -220,43 +237,39 @@ func BuildEPUBBytes(store *storage.Store, bookID string, bilingual bool) ([]byte
 			case "hr":
 				body.WriteString("<hr/>\n")
 			case "image":
-				if blk.ImgFile != "" {
-					imgDisk := filepath.Join(imgsDir, blk.ImgFile)
-					if rawImg, err := os.ReadFile(imgDisk); err == nil && len(rawImg) > 0 {
-						if !usedImages[blk.ImgFile] {
-							usedImages[blk.ImgFile] = true
-							_ = writeDeflated("OEBPS/imgs/"+blk.ImgFile, rawImg)
-							mt := mime.TypeByExtension(strings.ToLower(filepath.Ext(blk.ImgFile)))
-							if mt == "" {
-								mt = http.DetectContentType(rawImg)
-							}
-							manifestItems = append(manifestItems, fmt.Sprintf(`<item id="img-%d" href="imgs/%s" media-type="%s"/>`, len(usedImages), html.EscapeString(blk.ImgFile), mt))
-						}
-						capText := strings.TrimSpace(blk.CaptionZh)
-						if capText == "" {
-							capText = strings.TrimSpace(blk.CaptionOrig)
-						}
-						capHTML := ""
-						if capText != "" {
-							capHTML = fmt.Sprintf("<figcaption>%s</figcaption>", renderRichInline(capText))
-						}
-						body.WriteString(fmt.Sprintf(`<figure><img src="imgs/%s" alt=""/>%s</figure>`+"\n", html.EscapeString(blk.ImgFile), capHTML))
-					}
+				if blk.ImgFile == "" {
+					continue
 				}
+				if !usedImages[blk.ImgFile] {
+					mt, err := ar.image(imgsDir, blk.ImgFile, "OEBPS/imgs/")
+					if err != nil {
+						return fmt.Errorf("第 %d 章: %w", ch.Number, err)
+					}
+					usedImages[blk.ImgFile] = true
+					manifestItems = append(manifestItems, fmt.Sprintf(`<item id="img-%d" href="imgs/%s" media-type="%s"/>`, len(usedImages), html.EscapeString(blk.ImgFile), html.EscapeString(mt)))
+				}
+				capText := strings.TrimSpace(blk.CaptionZh)
+				if capText == "" {
+					capText = strings.TrimSpace(blk.CaptionOrig)
+				}
+				capHTML := ""
+				if capText != "" {
+					capHTML = fmt.Sprintf("<figcaption>%s</figcaption>", renderRichInline(capText))
+				}
+				body.WriteString(fmt.Sprintf(`<figure><img src="imgs/%s" alt=""/>%s</figure>`+"\n", html.EscapeString(blk.ImgFile), capHTML))
 			}
 		}
-
 		fname := fmt.Sprintf("ch_%03d.xhtml", idx+1)
 		chXHTML := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="%s">
 <head><title>%s</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
 <body>
 %s
 </body>
-</html>`, html.EscapeString(chapTitle), body.String())
+</html>`, lang, html.EscapeString(chapTitle), body.String())
 
-		_ = writeDeflated("OEBPS/"+fname, []byte(chXHTML))
+		ar.add("OEBPS/"+fname, []byte(chXHTML))
 		manifestItems = append(manifestItems, fmt.Sprintf(`<item id="ch%03d" href="%s" media-type="application/xhtml+xml"/>`, idx+1, fname))
 		spineItems = append(spineItems, fmt.Sprintf(`<itemref idref="ch%03d"/>`, idx+1))
 		navLis = append(navLis, fmt.Sprintf(`<li><a href="%s">%s</a></li>`, fname, html.EscapeString(chapTitle)))
@@ -265,20 +278,23 @@ func BuildEPUBBytes(store *storage.Store, bookID string, bilingual bool) ([]byte
 
 	navXHTML := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="%s">
 <head><title>目录</title><link rel="stylesheet" type="text/css" href="style.css"/></head>
 <body><nav epub:type="toc" id="toc"><h1>目录</h1><ol>%s</ol></nav></body>
-</html>`, strings.Join(navLis, "\n"))
-	_ = writeDeflated("OEBPS/nav.xhtml", []byte(navXHTML))
+</html>`, lang, strings.Join(navLis, "\n"))
+	ar.add("OEBPS/nav.xhtml", []byte(navXHTML))
 
 	uid := fmt.Sprintf("urn:bookpress:%s:%v", book.ID, bilingual)
+	if p.original {
+		uid = "urn:bookpress:" + book.ID + ":original"
+	}
 	tocNCX := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
 <head><meta name="dtb:uid" content="%s"/></head>
 <docTitle><text>%s</text></docTitle>
 <navMap>%s</navMap>
 </ncx>`, html.EscapeString(uid), html.EscapeString(titleMain), strings.Join(ncxPoints, "\n"))
-	_ = writeDeflated("OEBPS/toc.ncx", []byte(tocNCX))
+	ar.add("OEBPS/toc.ncx", []byte(tocNCX))
 
 	opf := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pub-id">
@@ -286,7 +302,7 @@ func BuildEPUBBytes(store *storage.Store, bookID string, bilingual bool) ([]byte
   <dc:identifier id="pub-id">%s</dc:identifier>
   <dc:title>%s</dc:title>
   <dc:creator>%s</dc:creator>
-  <dc:language>zh-CN</dc:language>
+  <dc:language>%s</dc:language>
   <meta property="dcterms:modified">%s</meta>
 </metadata>
 <manifest>
@@ -299,20 +315,15 @@ func BuildEPUBBytes(store *storage.Store, bookID string, bilingual bool) ([]byte
 		html.EscapeString(uid),
 		html.EscapeString(titleMain),
 		html.EscapeString(book.Author),
+		lang,
 		time.Now().UTC().Format("2006-01-02T15:04:05Z"),
 		strings.Join(manifestItems, "\n  "),
 		strings.Join(spineItems, "\n  "),
 	)
-	_ = writeDeflated("OEBPS/content.opf", []byte(opf))
+	ar.add("OEBPS/content.opf", []byte(opf))
 
-	if err := zw.Close(); err != nil {
-		return nil, "", err
-	}
-
-	safeName := sanitizeFileName(titleMain) + ".epub"
-	return buf.Bytes(), safeName, nil
+	return ar.err
 }
-
 func sanitizeFileName(name string) string {
 	invalid := `<>:"/\|?*`
 	var b strings.Builder
